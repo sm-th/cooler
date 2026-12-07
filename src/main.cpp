@@ -3,10 +3,11 @@
 // The Flipper answers "ok on" / "ok off" after transmitting; unacknowledged
 // commands are retried.
 //
-// Wi-Fi: on first boot (or when the saved network is gone) the ESP32 opens the
-// access point "cooler-setup"; join it from a phone and pick the home network.
-// Then http://cooler.local/ (or the IP shown on the Flipper / USB log) shows the
-// status and lets you change the thresholds, which are kept across reboots.
+// Wi-Fi: joins WIFI_SSID / WIFI_PASSWORD from secrets.ini when built with them;
+// otherwise, or when that network is unreachable, it opens the access point
+// "cooler-setup" to pick a network from a phone. Then http://cooler.local/ (or
+// the IP shown on the Flipper / USB log) shows the status and lets you change
+// the thresholds, which are kept across reboots.
 #include <Arduino.h>
 #include <DHT.h>
 #include <ESPmDNS.h>
@@ -240,6 +241,9 @@ void setup() {
   WiFi.setHostname(kHostname);
   wifiManager.setConfigPortalBlocking(false);  // the thermostat must keep running without Wi-Fi
   wifiManager.setTitle("Air conditioner");
+#if defined(WIFI_SSID) && defined(WIFI_PASSWORD)
+  wifiManager.preloadWiFi(WIFI_SSID, WIFI_PASSWORD);
+#endif
   if (!wifiManager.autoConnect(kSetupAp)) {
     Serial.printf("wifi: join the '%s' network to set up Wi-Fi\n", kSetupAp);
   }

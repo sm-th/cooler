@@ -1,3 +1,4 @@
 .pio/
 .direnv/
 __pycache__/
+secrets.ini
