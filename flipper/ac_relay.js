@@ -9,10 +9,11 @@ let infrared = require("infrared");
 let SIGNALS = __SIGNALS__;
 
 serial.setup("usart", 115200);
+serial.write("\n"); // the first byte after setup can be garbled; keep it off the first ack line
 print("AC relay ready, waiting for ESP32");
 
 while (true) {
-  let cmd = serial.readln();
+  let cmd = serial.readln(1000); // timeout is mandatory here; undefined when nothing arrived
   if (cmd !== "on" && cmd !== "off") {
     continue;
   }
