@@ -73,6 +73,29 @@ void readFlipper() {
   }
 }
 
+// Test hook on the USB serial port: "temp 33" makes the thermostat act on 33 C
+// instead of the sensor, "temp auto" returns to the DHT11.
+float simulatedTemp = NAN;
+
+void readUsb() {
+  static String line;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c != '\n' && c != '\r') {
+      if (line.length() < 32) line += c;
+      continue;
+    }
+    if (line == "temp auto") {
+      simulatedTemp = NAN;
+      Serial.println("using DHT11");
+    } else if (line.startsWith("temp ")) {
+      simulatedTemp = line.substring(5).toFloat();
+      Serial.printf("simulating %.1f C\n", simulatedTemp);
+    }
+    line = "";
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   Serial2.begin(kFlipperBaud, SERIAL_8N1, kFlipperRxPin, kFlipperTxPin);
@@ -82,6 +105,7 @@ void setup() {
 
 void loop() {
   readFlipper();
+  readUsb();
   uint32_t now = millis();
 
   if (wanted != Ac::Unknown && wanted != confirmed && now - lastSentAt >= kRetryMs) {
@@ -98,7 +122,7 @@ void loop() {
   readings[nextReading] = t;
   nextReading = (nextReading + 1) % kWindow;
   readingCount = std::min(readingCount + 1, kWindow);
-  float temp = median();
+  float temp = isnan(simulatedTemp) ? median() : simulatedTemp;
 
   Ac target = temp >= kOnAtC ? Ac::On : temp <= kOffAtC ? Ac::Off : wanted;
   if (target == Ac::On && everOff && now - offSince < kMinOffMs) {
