@@ -7,8 +7,10 @@
 // otherwise, or when that network is unreachable, it opens the access point
 // "cooler-setup" to pick a network from a phone. Then http://cooler.local/ (or
 // the IP shown on the Flipper / USB log) shows the status and lets you change
-// the thresholds, which are kept across reboots.
+// the thresholds, the automation switch and the night schedule, all kept across
+// reboots. Local time comes from NTP.
 #include <Arduino.h>
+#include <Update.h>
 #include <DHT.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
@@ -32,8 +34,10 @@ constexpr uint32_t kReadIntervalMs = 2000;     // DHT11 needs >= 1 s between rea
 constexpr uint32_t kRetryMs = 10 * 1000;       // resend until the Flipper acknowledges
 constexpr uint32_t kAnnounceMs = 60 * 1000;    // repeat the IP to the Flipper screen
 constexpr size_t kWindow = 5;                  // median filter against DHT11 glitches
+constexpr uint32_t kManualMs = 30 * 60 * 1000; // a web on/off overrides the thermostat this long
 constexpr const char* kHostname = "cooler";
 constexpr const char* kSetupAp = "cooler-setup";
+constexpr const char* kTimezone = "UTC0";  // POSIX TZ (no DST)
 
 enum class Ac { Unknown, On, Off };
 
@@ -46,6 +50,10 @@ uint32_t lastAnnounceAt = 0;
 
 float onAtC = kDefaultOnAtC;   // AC on when the room reaches this
 float offAtC = kDefaultOffAtC; // AC off when the room cools down to this
+bool automation = true;       // false: the thermostat leaves the AC alone
+bool scheduleOn = true;       // true: thermostat only between startMin and endMin
+uint16_t startMin = 0;        // minutes since local midnight; default 00:00-12:00
+uint16_t endMin = 12 * 60;
 
 float readings[kWindow];
 size_t readingCount = 0;
@@ -59,6 +67,8 @@ Ac confirmed = Ac::Unknown;  // what the Flipper reported it sent
 uint32_t lastSentAt = 0;
 uint32_t offSince = 0;
 bool everOff = false;
+Ac manual = Ac::Unknown;     // web override; Unknown = thermostat decides
+uint32_t manualSince = 0;
 
 // Test hook on the USB serial port: "temp 33" makes the thermostat act on 33 C
 // instead of the sensor, "temp auto" returns to the DHT11.
@@ -81,6 +91,39 @@ float median() {
 uint32_t restingSecondsLeft(uint32_t now) {
   if (!everOff || now - offSince >= kMinOffMs) return 0;
   return (kMinOffMs - (now - offSince)) / 1000;
+}
+
+uint32_t manualSecondsLeft(uint32_t now) {
+  if (manual == Ac::Unknown || now - manualSince >= kManualMs) return 0;
+  return (kManualMs - (now - manualSince)) / 1000;
+}
+
+// Minutes since local midnight, or -1 until NTP has synced.
+int localMinutes() {
+  struct tm tm;
+  if (!getLocalTime(&tm, 0)) return -1;
+  return tm.tm_hour * 60 + tm.tm_min;
+}
+
+bool inSchedule(int minutes) {
+  if (!scheduleOn || minutes < 0) return true;  // no schedule, or clock not synced yet
+  return startMin <= endMin ? minutes >= startMin && minutes < endMin
+                            : minutes >= startMin || minutes < endMin;  // window crosses midnight
+}
+
+String hhmm(int minutes) {
+  char buf[24];  // sized for any int so the compiler can prove no truncation
+  snprintf(buf, sizeof buf, "%02d:%02d", minutes / 60, minutes % 60);
+  return buf;
+}
+
+bool parseHhmm(const String& s, uint16_t& out) {
+  if (s.length() != 5 || s[2] != ':') return false;
+  int h = s.substring(0, 2).toInt(), m = s.substring(3).toInt();
+  if (!isDigit(s[0]) || !isDigit(s[1]) || !isDigit(s[3]) || !isDigit(s[4]) || h > 23 || m > 59)
+    return false;
+  out = h * 60 + m;
+  return true;
 }
 
 void sendWanted() {
@@ -138,14 +181,24 @@ const char kPage[] PROGMEM = R"html(<!doctype html>
 body{font-family:system-ui,sans-serif;max-width:420px;margin:24px auto;padding:0 16px}
 .t{font-size:56px;font-weight:600}.m{color:#666}
 label{display:block;margin:12px 0 4px}input{font-size:20px;width:100%;box-sizing:border-box;padding:6px}
+input[type=checkbox]{width:auto;margin-right:8px}.row{display:flex;gap:8px}
 button{margin-top:16px;font-size:20px;width:100%;padding:10px}#msg{margin-top:12px}
 </style></head><body>
 <div class="t" id="temp">—</div>
 <div class="m">humidity <span id="hum">—</span>%</div>
 <p>AC: <b id="ac">—</b> <span class="m" id="rest"></span></p>
+<p class="m"><span id="mode"></span> · <span id="clock"></span></p>
+<div style="display:flex;gap:8px">
+<button type="button" onclick="cmd('on')">Turn on</button>
+<button type="button" onclick="cmd('off')">Turn off</button>
+<button type="button" onclick="cmd('auto')">Auto</button>
+</div>
 <form id="f">
+<label><input type="checkbox" name="automation" id="automation">Automation enabled</label>
 <label>Turn on at, °C</label><input name="on" id="on" type="number" step="0.1">
 <label>Turn off at, °C</label><input name="off" id="off" type="number" step="0.1">
+<label><input type="checkbox" name="schedule" id="schedule">Only during these hours (AC off outside)</label>
+<div class="row"><input name="start" id="start" type="time"><input name="end" id="end" type="time"></div>
 <button>Save</button>
 </form>
 <div id="msg"></div>
@@ -161,15 +214,24 @@ async function poll(){
     if(s.wanted!==s.confirmed) a+=" → "+ac[s.wanted]+" (sending)";
     document.getElementById("ac").textContent=a;
     rest.textContent=s.resting_s?"compressor rest "+s.resting_s+" s":"";
-    if(!loaded){on.value=s.on;off.value=s.off;loaded=true;}
+    mode.textContent=s.manual_s?"manual for "+Math.ceil(s.manual_s/60)+" more min, then auto"
+      :!s.automation?"automation off"
+      :!s.in_window?"outside schedule, AC off until "+s.start
+      :"thermostat";
+    clock.textContent=s.time==null?"clock not synced":"time "+s.time;
+    if(!loaded){
+      on.value=s.on;off.value=s.off;automation.checked=s.automation;
+      schedule.checked=s.schedule;start.value=s.start;end.value=s.end;loaded=true;
+    }
   }catch(e){}
 }
-f.onsubmit=async e=>{
-  e.preventDefault();
-  const r=await fetch("/settings",{method:"POST",body:new URLSearchParams(new FormData(f))});
-  msg.textContent=r.ok?"Saved":await r.text();
+async function send(url,body,ok){
+  const r=await fetch(url,{method:"POST",body:new URLSearchParams(body)});
+  msg.textContent=r.ok?ok:await r.text();
   poll();
-};
+}
+function cmd(s){send("/ac",{state:s},s==="auto"?"Back to auto":"Sending "+s);}
+f.onsubmit=e=>{e.preventDefault();send("/settings",new FormData(f),"Saved");};
 poll();setInterval(poll,3000);
 </script></body></html>)html";
 
@@ -178,13 +240,21 @@ String jsonNumber(float v) {
 }
 
 void handleStatus() {
+  int minutes = localMinutes();
   String json = "{\"temp\":" + jsonNumber(roomTemp) +
                 ",\"humidity\":" + jsonNumber(roomHumidity) +
                 ",\"wanted\":\"" + name(wanted) + "\"" +
                 ",\"confirmed\":\"" + name(confirmed) + "\"" +
                 ",\"on\":" + String(onAtC, 1) +
                 ",\"off\":" + String(offAtC, 1) +
-                ",\"resting_s\":" + String(restingSecondsLeft(millis())) + "}";
+                ",\"resting_s\":" + String(restingSecondsLeft(millis())) +
+                ",\"manual_s\":" + String(manualSecondsLeft(millis())) +
+                ",\"automation\":" + (automation ? "true" : "false") +
+                ",\"schedule\":" + (scheduleOn ? "true" : "false") +
+                ",\"start\":\"" + hhmm(startMin) + "\"" +
+                ",\"end\":\"" + hhmm(endMin) + "\"" +
+                ",\"time\":" + (minutes < 0 ? String("null") : "\"" + hhmm(minutes) + "\"") +
+                ",\"in_window\":" + (inSchedule(minutes) ? "true" : "false") + "}";
   server.send(200, "application/json", json);
 }
 
@@ -198,12 +268,79 @@ void handleSettings() {
                     String(kMaxThresholdC, 0) + ", on − off ≥ " + String(kMinGapC, 1) + " °C");
     return;
   }
+  uint16_t start, end;
+  if (!parseHhmm(server.arg("start"), start) || !parseHhmm(server.arg("end"), end) || start == end) {
+    server.send(400, "text/plain", "Schedule needs two different times, HH:MM");
+    return;
+  }
   onAtC = on;
   offAtC = off;
+  automation = server.hasArg("automation");  // unchecked boxes are not submitted
+  scheduleOn = server.hasArg("schedule");
+  startMin = start;
+  endMin = end;
   prefs.putFloat("on", onAtC);
   prefs.putFloat("off", offAtC);
-  Serial.printf("thresholds set: on at %.1f C, off at %.1f C\n", onAtC, offAtC);
+  prefs.putBool("auto", automation);
+  prefs.putBool("sched", scheduleOn);
+  prefs.putUShort("start", startMin);
+  prefs.putUShort("end", endMin);
+  Serial.printf("settings: on %.1f C, off %.1f C, automation %d, schedule %d %s-%s\n", onAtC,
+                offAtC, automation, scheduleOn, hhmm(startMin).c_str(), hhmm(endMin).c_str());
   server.send(204);
+}
+
+void handleAc() {
+  String state = server.arg("state");
+  if (state == "auto") {
+    manual = Ac::Unknown;
+    Serial.println("manual override cleared");
+    server.send(204);
+    return;
+  }
+  if (state != "on" && state != "off") {
+    server.send(400, "text/plain", "state must be on, off or auto");
+    return;
+  }
+  uint32_t now = millis();
+  if (state == "on" && restingSecondsLeft(now)) {
+    server.send(409, "text/plain",
+                "Compressor rest: " + String(restingSecondsLeft(now)) + " s left");
+    return;
+  }
+  manual = state == "on" ? Ac::On : Ac::Off;
+  manualSince = now;
+  wanted = manual;
+  sendWanted();
+  Serial.printf("manual override: %s\n", name(manual));
+  server.send(204);
+}
+
+// Firmware update over HTTP (pio run -e ota -t upload). Plain HTTP from the
+// uploader to the ESP32, so it works across subnets and through the Mac's
+// firewall, unlike espota which needs the ESP32 to connect back.
+void handleUpdateUpload() {
+  HTTPUpload& upload = server.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    Serial.printf("update: receiving %s\n", upload.filename.c_str());
+    Update.begin(UPDATE_SIZE_UNKNOWN);
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    Update.write(upload.buf, upload.currentSize);
+  } else if (upload.status == UPLOAD_FILE_END) {
+    Update.end(true);
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    Update.abort();
+  }
+}
+
+void handleUpdateDone() {
+  if (Update.hasError()) {
+    server.send(500, "text/plain", String("update failed: ") + Update.errorString());
+    return;
+  }
+  server.send(200, "text/plain", "update ok, rebooting\n");
+  delay(200);
+  ESP.restart();
 }
 
 void serviceWifi() {
@@ -213,6 +350,8 @@ void serviceWifi() {
     server.on("/", [] { server.send_P(200, "text/html; charset=utf-8", kPage); });
     server.on("/status", handleStatus);
     server.on("/settings", HTTP_POST, handleSettings);
+    server.on("/ac", HTTP_POST, handleAc);
+    server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
     server.begin();
     MDNS.begin(kHostname);
     MDNS.addService("http", "tcp", 80);
@@ -236,7 +375,12 @@ void setup() {
   prefs.begin("cooler");
   onAtC = prefs.getFloat("on", kDefaultOnAtC);
   offAtC = prefs.getFloat("off", kDefaultOffAtC);
+  automation = prefs.getBool("auto", true);
+  scheduleOn = prefs.getBool("sched", scheduleOn);
+  startMin = prefs.getUShort("start", startMin);
+  endMin = prefs.getUShort("end", endMin);
   Serial.printf("thermostat: on at %.1f C, off at %.1f C\n", onAtC, offAtC);
+  configTzTime(kTimezone, "pool.ntp.org", "time.google.com");  // syncs once Wi-Fi is up
 
   WiFi.setHostname(kHostname);
   wifiManager.setConfigPortalBlocking(false);  // the thermostat must keep running without Wi-Fi
@@ -273,7 +417,17 @@ void loop() {
   float temp = isnan(simulatedTemp) ? median() : simulatedTemp;
   roomTemp = temp;
 
-  Ac target = temp >= onAtC ? Ac::On : temp <= offAtC ? Ac::Off : wanted;
+  if (manual != Ac::Unknown && now - manualSince >= kManualMs) {
+    manual = Ac::Unknown;
+    Serial.println("manual override expired");
+  }
+  // Priority: manual override, automation switch, schedule window, thermostat.
+  Ac target = manual != Ac::Unknown           ? manual
+              : !automation                   ? wanted  // leave the AC alone
+              : !inSchedule(localMinutes())   ? Ac::Off
+              : temp >= onAtC                 ? Ac::On
+              : temp <= offAtC                ? Ac::Off
+                                              : wanted;
   if (target == Ac::On && restingSecondsLeft(now)) {
     Serial.printf("T %.1f, compressor resting %lus more\n", temp, restingSecondsLeft(now));
     return;
