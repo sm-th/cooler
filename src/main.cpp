@@ -11,9 +11,10 @@ constexpr uint8_t kFlipperRxPin = 16; // <- Flipper pin 13 (TX)
 constexpr uint8_t kFlipperTxPin = 17; // -> Flipper pin 14 (RX)
 constexpr uint32_t kFlipperBaud = 115200;
 
-constexpr float kOnAtC = 27.0;   // AC on when the room reaches this
-constexpr float kOffAtC = 25.0;  // AC off when the room cools down to this
-constexpr uint32_t kMinOffMs = 3 * 60 * 1000;  // compressor rest before restarting
+// Thresholds come from platformio.ini build_flags so each env can set its own.
+constexpr float kOnAtC = AC_ON_AT_C;    // AC on when the room reaches this
+constexpr float kOffAtC = AC_OFF_AT_C;  // AC off when the room cools down to this
+constexpr uint32_t kMinOffMs = AC_MIN_OFF_S * 1000UL;  // compressor rest before restarting
 constexpr uint32_t kReadIntervalMs = 2000;     // DHT11 needs >= 1 s between reads
 constexpr uint32_t kRetryMs = 10 * 1000;       // resend until the Flipper acknowledges
 constexpr size_t kWindow = 5;                  // median filter against DHT11 glitches

@@ -127,12 +127,14 @@ def cmd_update(flipper, args):
 
 
 def cmd_install(flipper, args):
-    signals = parse_ir(flipper.read_file(args.remote))
     relay = {}
     for name in ("on", "off"):
-        sig = signals.get(name)
+        path = getattr(args, name)
+        signals = parse_ir(flipper.read_file(path))
+        # A button named "on"/"off", or the only button of a single-signal remote.
+        sig = signals.get(name) or (next(iter(signals.values())) if len(signals) == 1 else None)
         if sig is None:
-            sys.exit(f"{args.remote} has no button '{name}' (found: {', '.join(signals) or 'none'})")
+            sys.exit(f"{path} has no button '{name}' (found: {', '.join(signals) or 'none'})")
         if sig.get("type") != "raw":
             sys.exit(f"'{name}' was decoded as {sig.get('protocol')}, expected a raw AC signal")
         relay[name] = {
@@ -158,7 +160,8 @@ def main():
     update.add_argument("package", help="extracted update package dir, e.g. f7-update-unlshd-097")
     update.set_defaults(fn=cmd_update)
     install = sub.add_parser("install")
-    install.add_argument("--remote", default="/ext/infrared/AC.ir", help="learned remote file on the Flipper")
+    install.add_argument("--on", default="/ext/infrared/AC.ir", help="remote file with the power-on signal")
+    install.add_argument("--off", default="/ext/infrared/AC.ir", help="remote file with the power-off signal")
     install.set_defaults(fn=cmd_install)
     args = p.parse_args()
     args.fn(Flipper(args.port or find_flipper()), args)
