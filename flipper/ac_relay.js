@@ -1,4 +1,4 @@
-// AC IR relay for the ESP32 thermostat (Momentum / Unleashed firmware).
+// AC IR relay for the ESP32 thermostat (Unleashed firmware: JS "infrared" module).
 // Wiring: Flipper pin 13 (TX) -> ESP32 GPIO 16, pin 14 (RX) <- ESP32 GPIO 17, GND <-> GND.
 // The ESP32 sends "on" / "off" lines; we transmit the learned IR signal and answer "ok <cmd>".
 // SIGNALS is filled in by `python flipper.py install` from the learned remote.
