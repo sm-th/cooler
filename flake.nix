@@ -14,6 +14,7 @@
             # Linux needs the FHS wrapper so toolchains downloaded by PlatformIO can run.
             (if pkgs.stdenv.hostPlatform.isLinux then pkgs.platformio else pkgs.platformio-core)
             pkgs.esptool
+            (pkgs.python3.withPackages (ps: [ ps.pyserial ]))
           ];
         };
       });

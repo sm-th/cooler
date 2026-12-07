@@ -1,35 +1,25 @@
-// Step 1: capture the AC remote. Point the remote at the IR receiver,
-// press buttons, read the protocol and state from the serial monitor.
+// Room thermometer: prints "T <celsius> H <percent>" every 2 s over USB serial.
+// The thermostat logic and IR control live in thermostat.py on the host.
 #include <Arduino.h>
-#include <IRrecv.h>
-#include <IRac.h>
-#include <IRutils.h>
+#include <DHT.h>
 
-constexpr uint16_t kRecvPin = 14;       // IR receiver OUT
-constexpr uint16_t kCaptureBufferSize = 1024;  // AC frames are long
-constexpr uint8_t kAcFrameGapMs = 50;  // AC protocols need a longer gap than TV remotes (lib default 15)
+constexpr uint8_t kDhtPin = 4;            // DHT11 module S/OUT
+constexpr uint32_t kReadIntervalMs = 2000;  // DHT11 needs >= 1 s between reads
 
-IRrecv irrecv(kRecvPin, kCaptureBufferSize, kAcFrameGapMs, true);
-decode_results results;
+DHT dht(kDhtPin, DHT11);
 
 void setup() {
   Serial.begin(115200);
-  irrecv.setUnknownThreshold(12);
-  irrecv.enableIRIn();
-  Serial.printf("\nIR capture ready on GPIO %u\n", kRecvPin);
+  dht.begin();
 }
 
 void loop() {
-  if (!irrecv.decode(&results)) return;
-
-  Serial.println(resultToHumanReadableBasic(&results));
-  if (IRac::isProtocolSupported(results.decode_type)) {
-    Serial.println("AC protocol supported by IRac: yes");
-    Serial.println(IRAcUtils::resultAcToString(&results));
-  } else {
-    Serial.println("AC protocol supported by IRac: no, raw capture below");
-    Serial.println(resultToSourceCode(&results));
+  delay(kReadIntervalMs);
+  float t = dht.readTemperature();
+  float h = dht.readHumidity();
+  if (isnan(t) || isnan(h)) {
+    Serial.println("ERR dht read failed");
+    return;
   }
-  Serial.println("----");
-  yield();
+  Serial.printf("T %.1f H %.1f\n", t, h);
 }
