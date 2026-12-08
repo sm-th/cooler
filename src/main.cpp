@@ -105,11 +105,22 @@ int localMinutes() {
   return tm.tm_hour * 60 + tm.tm_min;
 }
 
-bool inSchedule(int minutes) {
-  if (!scheduleOn || minutes < 0) return true;  // no schedule, or clock not synced yet
-  return startMin <= endMin ? minutes >= startMin && minutes < endMin
-                            : minutes >= startMin || minutes < endMin;  // window crosses midnight
+enum class Window { Unknown, In, Out };
+
+// Unknown until NTP has synced: with a schedule set, nothing is decided blind.
+Window scheduleWindow(int minutes) {
+  if (!scheduleOn) return Window::In;
+  if (minutes < 0) return Window::Unknown;
+  bool in = startMin <= endMin ? minutes >= startMin && minutes < endMin
+                               : minutes >= startMin || minutes < endMin;  // crosses midnight
+  return in ? Window::In : Window::Out;
 }
+
+const char* name(Window w) {
+  return w == Window::In ? "in" : w == Window::Out ? "out" : "unknown";
+}
+
+Window lastWindow = Window::Unknown;
 
 String hhmm(int minutes) {
   char buf[24];  // sized for any int so the compiler can prove no truncation
@@ -216,7 +227,8 @@ async function poll(){
     rest.textContent=s.resting_s?"compressor rest "+s.resting_s+" s":"";
     mode.textContent=s.manual_s?"manual for "+Math.ceil(s.manual_s/60)+" more min, then auto"
       :!s.automation?"automation off"
-      :!s.in_window?"outside schedule, AC off until "+s.start
+      :s.window==="out"?"outside schedule: hands off until "+s.start+", off at "+s.end
+      :s.window==="unknown"?"waiting for the clock"
       :"thermostat";
     clock.textContent=s.time==null?"clock not synced":"time "+s.time;
     if(!loaded){
@@ -254,7 +266,7 @@ void handleStatus() {
                 ",\"start\":\"" + hhmm(startMin) + "\"" +
                 ",\"end\":\"" + hhmm(endMin) + "\"" +
                 ",\"time\":" + (minutes < 0 ? String("null") : "\"" + hhmm(minutes) + "\"") +
-                ",\"in_window\":" + (inSchedule(minutes) ? "true" : "false") + "}";
+                ",\"window\":\"" + name(scheduleWindow(minutes)) + "\"}";
   server.send(200, "application/json", json);
 }
 
@@ -421,13 +433,19 @@ void loop() {
     manual = Ac::Unknown;
     Serial.println("manual override expired");
   }
-  // Priority: manual override, automation switch, schedule window, thermostat.
-  Ac target = manual != Ac::Unknown           ? manual
-              : !automation                   ? wanted  // leave the AC alone
-              : !inSchedule(localMinutes())   ? Ac::Off
-              : temp >= onAtC                 ? Ac::On
-              : temp <= offAtC                ? Ac::Off
-                                              : wanted;
+  // Priority: manual override, automation switch, schedule, thermostat.
+  // Outside the schedule the AC is left to the people in the room; it is only
+  // switched off once, when the window closes.
+  Window window = scheduleWindow(localMinutes());
+  bool windowClosed = window == Window::Out && lastWindow == Window::In;
+  if (window != Window::Unknown) lastWindow = window;
+  Ac target = manual != Ac::Unknown    ? manual
+              : !automation            ? wanted
+              : windowClosed           ? Ac::Off
+              : window != Window::In   ? wanted
+              : temp >= onAtC          ? Ac::On
+              : temp <= offAtC         ? Ac::Off
+                                       : wanted;
   if (target == Ac::On && restingSecondsLeft(now)) {
     Serial.printf("T %.1f, compressor resting %lus more\n", temp, restingSecondsLeft(now));
     return;
