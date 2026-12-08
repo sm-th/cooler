@@ -120,8 +120,6 @@ const char* name(Window w) {
   return w == Window::In ? "in" : w == Window::Out ? "out" : "unknown";
 }
 
-Window lastWindow = Window::Unknown;
-
 String hhmm(int minutes) {
   char buf[24];  // sized for any int so the compiler can prove no truncation
   snprintf(buf, sizeof buf, "%02d:%02d", minutes / 60, minutes % 60);
@@ -208,7 +206,7 @@ button{margin-top:16px;font-size:20px;width:100%;padding:10px}#msg{margin-top:12
 <label><input type="checkbox" name="automation" id="automation">Automation enabled</label>
 <label>Turn on at, °C</label><input name="on" id="on" type="number" step="0.1">
 <label>Turn off at, °C</label><input name="off" id="off" type="number" step="0.1">
-<label><input type="checkbox" name="schedule" id="schedule">Only during these hours (AC off outside)</label>
+<label><input type="checkbox" name="schedule" id="schedule">Auto-on only during these hours (auto-off works all day)</label>
 <div class="row"><input name="start" id="start" type="time"><input name="end" id="end" type="time"></div>
 <button>Save</button>
 </form>
@@ -227,9 +225,9 @@ async function poll(){
     rest.textContent=s.resting_s?"compressor rest "+s.resting_s+" s":"";
     mode.textContent=s.manual_s?"manual for "+Math.ceil(s.manual_s/60)+" more min, then auto"
       :!s.automation?"automation off"
-      :s.window==="out"?"outside schedule: hands off until "+s.start+", off at "+s.end
-      :s.window==="unknown"?"waiting for the clock"
-      :"thermostat";
+      :s.window==="out"?"auto-off only; auto-on from "+s.start
+      :s.window==="unknown"?"auto-off only until the clock syncs"
+      :"auto-on and auto-off";
     clock.textContent=s.time==null?"clock not synced":"time "+s.time;
     if(!loaded){
       on.value=s.on;off.value=s.off;automation.checked=s.automation;
@@ -427,30 +425,32 @@ void loop() {
   nextReading = (nextReading + 1) % kWindow;
   readingCount = std::min(readingCount + 1, kWindow);
   float temp = isnan(simulatedTemp) ? median() : simulatedTemp;
+  // The room cooling past the off threshold means the AC is running, even when
+  // it was switched on by its own remote, so "off" is sent on that edge even if
+  // the last command we sent was already "off".
+  bool cooledDown = !isnan(roomTemp) && roomTemp > offAtC && temp <= offAtC;
   roomTemp = temp;
 
   if (manual != Ac::Unknown && now - manualSince >= kManualMs) {
     manual = Ac::Unknown;
     Serial.println("manual override expired");
   }
-  // Priority: manual override, automation switch, schedule, thermostat.
-  // Outside the schedule the AC is left to the people in the room; it is only
-  // switched off once, when the window closes.
-  Window window = scheduleWindow(localMinutes());
-  bool windowClosed = window == Window::Out && lastWindow == Window::In;
-  if (window != Window::Unknown) lastWindow = window;
-  Ac target = manual != Ac::Unknown    ? manual
-              : !automation            ? wanted
-              : windowClosed           ? Ac::Off
-              : window != Window::In   ? wanted
-              : temp >= onAtC          ? Ac::On
-              : temp <= offAtC         ? Ac::Off
-                                       : wanted;
+  if (manual == Ac::On && temp <= offAtC) {
+    manual = Ac::Unknown;  // a manual "on" ends once the room is cool; auto-off takes over
+  }
+  // Priority: manual override, automation switch, then the thermostat:
+  // auto-off at the low threshold around the clock, auto-on only inside the schedule.
+  bool autoOnAllowed = scheduleWindow(localMinutes()) == Window::In;
+  Ac target = manual != Ac::Unknown               ? manual
+              : !automation                       ? wanted
+              : temp <= offAtC                    ? Ac::Off
+              : temp >= onAtC && autoOnAllowed    ? Ac::On
+                                                  : wanted;
   if (target == Ac::On && restingSecondsLeft(now)) {
     Serial.printf("T %.1f, compressor resting %lus more\n", temp, restingSecondsLeft(now));
     return;
   }
-  if (target != wanted) {
+  if (target != wanted || (target == Ac::Off && cooledDown && manual == Ac::Unknown)) {
     wanted = target;
     sendWanted();
   }
