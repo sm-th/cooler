@@ -67,6 +67,8 @@ IRrecv irrecv(kIrRxPin, kIrCaptureSize, kIrFrameGapMs, true);
 decode_results irResult;
 std::vector<uint16_t> irSignal[2];  // [0] = on, [1] = off; raw mark/space timings in µs
 Ac learning = Ac::Unknown;           // which signal the next capture is stored as
+String lastChange = "none yet";      // last on/off command: what, when, by whom
+void telegramNotify(const String& text);
 uint32_t learnSince = 0;
 String lastIrSeen = "nothing yet";   // summary of the last captured IR frame
 
@@ -214,6 +216,8 @@ void readIr() {
   uint32_t now = millis();
   if (learning != Ac::Unknown && now - learnSince >= kLearnMs) {
     Serial.printf("ir learn '%s': timed out\n", name(learning));
+    telegramNotify(String("Learning timed out: no ") + (learning == Ac::On ? "ON" : "OFF") +
+                   " signal. Is the receiver connected to D19?");
     learning = Ac::Unknown;
   }
   if (!irrecv.decode(&irResult)) return;
@@ -231,6 +235,9 @@ void readIr() {
   delete[] raw;
   prefs.putBytes(signalKey(learning), sig.data(), sig.size() * sizeof(uint16_t));
   Serial.printf("ir learn '%s': stored %u timings\n", name(learning), length);
+  telegramNotify(learning == Ac::On
+                     ? "ON recorded (" + String(length) + " timings). Now press OFF on the remote."
+                     : "OFF recorded (" + String(length) + " timings). Done: the new remote is learned.");
   // One learn session takes two presses: first ON, then OFF, each with its own timeout.
   learning = learning == Ac::On ? Ac::Off : Ac::Unknown;
   learnSince = millis();
@@ -384,6 +391,7 @@ String statusText() {
   s += "\nSchedule: " + (scheduleOn ? hhmm(startMin) + "–" + hhmm(endMin) : String("off"));
   s += "\nTime: " + (minutes < 0 ? String("not synced") : hhmm(minutes));
   if (restS) s += "\nCompressor rest: " + String(restS) + " s";
+  s += "\nLast change: " + lastChange;
   return s;
 }
 
@@ -418,8 +426,23 @@ void saveAutomation(bool enabled) {
   Serial.printf("automation %d\n", automation);
 }
 
-// state: "on", "off" (manual for kManualMs) or "auto". Returns an error or "".
-String applyManual(const String& state) {
+// Records an on/off command for the status and tells the Telegram chats.
+void announce(Ac s, const String& source) {
+  int minutes = localMinutes();
+  lastChange = String(name(s)) + (minutes < 0 ? "" : " at " + hhmm(minutes)) + ", " + source;
+  telegramNotify(String("AC turned ") + name(s) + " – " + source);
+}
+
+void startLearning() {
+  learning = Ac::On;
+  learnSince = millis();
+  Serial.println("ir learn: waiting for ON, then OFF");
+  telegramNotify("Learning the remote: point it at the receiver and press ON.");
+}
+
+// state: "on", "off" (manual for kManualMs) or "auto"; source says who asked.
+// Returns an error or "".
+String applyManual(const String& state, const String& source) {
   if (state == "auto") {
     manual = Ac::Unknown;
     Serial.println("manual override cleared");
@@ -435,6 +458,7 @@ String applyManual(const String& state) {
   wanted = manual;
   sendWanted();
   Serial.printf("manual override: %s\n", name(manual));
+  announce(manual, source);
   return "";
 }
 
@@ -483,7 +507,7 @@ void handleSettings() {
 }
 
 void handleAc() {
-  String error = applyManual(server.arg("state"));
+  String error = applyManual(server.arg("state"), "web page");
   if (error.length()) {
     server.send(409, "text/plain", error);
     return;
@@ -494,9 +518,7 @@ void handleAc() {
 void handleIr() {
   String action = server.arg("action");
   if (action == "learn") {
-    learning = Ac::On;
-    learnSince = millis();
-    Serial.println("ir learn: waiting for ON, then OFF");
+    startLearning();
   } else if (action == "test_on" || action == "test_off") {
     Ac s = action == "test_on" ? Ac::On : Ac::Off;
     if (!sendIr(s)) {
@@ -541,6 +563,7 @@ uint32_t lastTelegramPollAt = 0;
 const char kTelegramHelp[] =
     "/status – control panel with buttons\n"
     "/on, /off – switch the AC now (holds 30 min), /auto – back to automation\n"
+    "/learn – learn a new remote (press ON, then OFF)\n"
     "/set 27.5 26.3 – turn on at / turn off at, °C\n"
     "/schedule 00:00 12:00 – hours when auto-on is allowed; /schedule off\n"
     "/automation on | off";
@@ -561,15 +584,26 @@ String panelKeyboard() {
          button("Off at " + String(offAtC - kButtonStepC, 1), "off-") + "," +
          button("Off at " + String(offAtC + kButtonStepC, 1), "off+") + "],[" +
          button(String("Automation: ") + (automation ? "on" : "off"), "automation") + "," +
-         button("Schedule: " + schedule, "schedule") + "],[" + button("Refresh", "refresh") + "]]";
+         button("Schedule: " + schedule, "schedule") + "],[" +
+         button("Learn remote", "learn") + "," + button("Test ON", "test_on") + "," +
+         button("Test OFF", "test_off") + "],[" + button("Refresh", "refresh") + "]]";
 }
 
 // Handles a panel button; returns the short notice Telegram pops up.
-String telegramButton(const String& data) {
+String telegramButton(const String& data, const String& who) {
   if (data == "on" || data == "off" || data == "auto") {
-    String error = applyManual(data);
+    String error = applyManual(data, "Telegram, " + who);
     if (error.length()) return error;
     return data == "auto" ? "Back to automation" : "Sent " + data;
+  }
+  if (data == "learn") {
+    startLearning();
+    return "Press ON on the remote, then OFF";
+  }
+  if (data == "test_on" || data == "test_off") {
+    Ac s = data == "test_on" ? Ac::On : Ac::Off;
+    return sendIr(s) ? String("Sent ") + name(s) + " via the IR LED"
+                     : String(name(s)) + " is not learned yet";
   }
   if (data == "on-" || data == "on+" || data == "off-" || data == "off+") {
     float step = data.endsWith("+") ? kButtonStepC : -kButtonStepC;
@@ -609,9 +643,13 @@ void telegramNotify(const String& text) {
 #endif
 }
 
-String telegramCommand(const String& cmd, const String& args) {
+String telegramCommand(const String& cmd, const String& args, const String& who) {
+  if (cmd == "/learn") {
+    startLearning();
+    return "";  // startLearning already posted the instructions
+  }
   if (cmd == "/on" || cmd == "/off" || cmd == "/auto") {
-    String error = applyManual(cmd.substring(1));
+    String error = applyManual(cmd.substring(1), "Telegram, " + who);
     if (error.length()) return error;
     return (cmd == "/auto" ? String("Back to automation.") : "Sent " + cmd.substring(1) + ".") +
            "\n\n" + statusText();
@@ -660,7 +698,7 @@ void pollTelegram() {
     }
     if (msg.type == "callback_query") {  // a panel button: update that message in place
       Serial.printf("telegram %s: button %s\n", msg.chat_id.c_str(), msg.text.c_str());
-      bot.answerCallbackQuery(msg.query_id, telegramButton(msg.text));
+      bot.answerCallbackQuery(msg.query_id, telegramButton(msg.text, msg.from_name));
       bot.sendMessageWithInlineKeyboard(msg.chat_id, statusText(), "", panelKeyboard(),
                                         msg.message_id);
       continue;
@@ -679,7 +717,8 @@ void pollTelegram() {
     if (cmd == "/status" || cmd == "/start") {
       bot.sendMessageWithInlineKeyboard(msg.chat_id, statusText(), "", panelKeyboard());
     } else {
-      bot.sendMessage(msg.chat_id, telegramCommand(cmd, args), "");
+      String reply = telegramCommand(cmd, args, msg.from_name);
+      if (reply.length()) bot.sendMessage(msg.chat_id, reply, "");
     }
   }
 #endif
@@ -828,11 +867,10 @@ void loop() {
     wanted = target;
     sendWanted();
     if (automatic) {
-      telegramNotify(String("AC turned ") + (wanted == Ac::On ? "on" : "off") + " automatically: " +
-                     String(temp, 1) + " °C (" +
-                     (wanted == Ac::On ? "on at " + String(onAtC, 1)
-                                       : "off at " + String(offAtC, 1)) +
-                     " °C)");
+      announce(wanted, "automation, " + String(temp, 1) + " °C (" +
+                           (wanted == Ac::On ? "on at " + String(onAtC, 1)
+                                             : "off at " + String(offAtC, 1)) +
+                           " °C)");
     }
   }
   Serial.printf("T %.1f, AC wanted %s, confirmed %s\n", temp, name(wanted), name(confirmed));
