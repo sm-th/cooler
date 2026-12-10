@@ -1,7 +1,9 @@
-// Room thermostat. Reads a DHT11 and tells the Flipper Zero (running
-// flipper/ac_relay.js) over UART to send the AC remote's "on"/"off" IR signal.
-// The Flipper answers "ok on" / "ok off" after transmitting; unacknowledged
-// commands are retried.
+// Room thermostat. Reads a DHT11 and switches the AC by replaying its remote's
+// "on"/"off" IR signal, through one of two transmitters (chosen on the web page):
+//  - Flipper Zero running flipper/ac_relay.js, over UART; it answers "ok on" /
+//    "ok off" after transmitting and unacknowledged commands are retried;
+//  - an IR LED module on the ESP32, with signals learned from the remote through
+//    an IR receiver module (no acknowledgement: IR is one-way).
 //
 // Wi-Fi: joins WIFI_SSID / WIFI_PASSWORD from secrets.ini when built with them;
 // otherwise, or when that network is unreachable, it opens the access point
@@ -10,6 +12,10 @@
 // the thresholds, the automation switch and the night schedule, all kept across
 // reboots. Local time comes from NTP.
 #include <Arduino.h>
+#include <IRrecv.h>
+#include <IRremoteESP8266.h>
+#include <IRsend.h>
+#include <IRutils.h>
 #include <Update.h>
 #include <DHT.h>
 #include <ESPmDNS.h>
@@ -18,10 +24,16 @@
 #include <WiFiManager.h>
 #include <algorithm>
 
-constexpr uint8_t kDhtPin = 4;        // DHT11 S
-constexpr uint8_t kFlipperRxPin = 16; // <- Flipper pin 13 (TX)
-constexpr uint8_t kFlipperTxPin = 17; // -> Flipper pin 14 (RX)
+constexpr uint8_t kDhtPin = 4;          // DHT11 DAT
+constexpr uint8_t kFlipperRxPin = 16;   // RX2 <- Flipper pin 13 (TX)
+constexpr uint8_t kFlipperTxPin = 17;   // TX2 -> Flipper pin 14 (RX)
 constexpr uint32_t kFlipperBaud = 115200;
+constexpr uint8_t kIrTxPin = 18;        // IR LED module S
+constexpr uint8_t kIrRxPin = 19;        // IR receiver module S
+constexpr uint16_t kIrCaptureSize = 1024;  // AC frames are long
+constexpr uint8_t kIrFrameGapMs = 50;      // AC frames have longer gaps than TV remotes
+constexpr uint16_t kIrCarrierKhz = 38;
+constexpr uint32_t kLearnMs = 30 * 1000;   // how long "learn" waits for a remote press
 
 constexpr float kDefaultOnAtC = 27.4;
 constexpr float kDefaultOffAtC = 26.6;
@@ -40,6 +52,7 @@ constexpr const char* kSetupAp = "cooler-setup";
 constexpr const char* kTimezone = "UTC0";  // POSIX TZ (no DST)
 
 enum class Ac { Unknown, On, Off };
+enum class Transmitter { Flipper, IrLed };
 
 DHT dht(kDhtPin, DHT11);
 Preferences prefs;
@@ -47,6 +60,13 @@ WiFiManager wifiManager;
 WebServer server(80);
 bool serverStarted = false;
 uint32_t lastAnnounceAt = 0;
+IRsend irsend(kIrTxPin);
+IRrecv irrecv(kIrRxPin, kIrCaptureSize, kIrFrameGapMs, true);
+decode_results irResult;
+std::vector<uint16_t> irSignal[2];  // [0] = on, [1] = off; raw mark/space timings in µs
+Ac learning = Ac::Unknown;           // which signal the next capture is stored as
+uint32_t learnSince = 0;
+String lastIrSeen = "nothing yet";   // summary of the last captured IR frame
 
 float onAtC = kDefaultOnAtC;   // AC on when the room reaches this
 float offAtC = kDefaultOffAtC; // AC off when the room cools down to this
@@ -54,6 +74,7 @@ bool automation = true;       // false: the thermostat leaves the AC alone
 bool scheduleOn = true;       // true: thermostat only between startMin and endMin
 uint16_t startMin = 0;        // minutes since local midnight; default 00:00-12:00
 uint16_t endMin = 12 * 60;
+Transmitter transmitter = Transmitter::Flipper;
 
 float readings[kWindow];
 size_t readingCount = 0;
@@ -135,10 +156,81 @@ bool parseHhmm(const String& s, uint16_t& out) {
   return true;
 }
 
+const char* name(Transmitter t) {
+  return t == Transmitter::IrLed ? "ir" : "flipper";
+}
+
+std::vector<uint16_t>& signalFor(Ac s) {
+  return irSignal[s == Ac::On ? 0 : 1];
+}
+
+const char* signalKey(Ac s) {
+  return s == Ac::On ? "ir_on" : "ir_off";
+}
+
+void loadSignal(Ac s) {
+  std::vector<uint16_t>& sig = signalFor(s);
+  sig.resize(prefs.getBytesLength(signalKey(s)) / sizeof(uint16_t));
+  if (!sig.empty()) prefs.getBytes(signalKey(s), sig.data(), sig.size() * sizeof(uint16_t));
+}
+
+// Returns false when that signal has not been learned yet.
+bool sendIr(Ac s) {
+  const std::vector<uint16_t>& sig = signalFor(s);
+  if (sig.empty()) return false;
+  irrecv.disableIRIn();  // don't capture our own transmission
+  irsend.sendRaw(sig.data(), sig.size(), kIrCarrierKhz);
+  irrecv.enableIRIn();
+  return true;
+}
+
+void markConfirmed(Ac s) {
+  confirmed = s;
+  if (s == Ac::Off) {
+    offSince = millis();
+    everOff = true;
+  }
+}
+
 void sendWanted() {
-  Serial2.printf("%s\n", name(wanted));
   lastSentAt = millis();
-  Serial.printf("-> flipper: %s\n", name(wanted));
+  if (transmitter == Transmitter::Flipper) {
+    Serial2.printf("%s\n", name(wanted));
+    Serial.printf("-> flipper: %s\n", name(wanted));
+    return;
+  }
+  if (sendIr(wanted)) {
+    markConfirmed(wanted);  // nothing can confirm an IR LED; assume it was seen
+    Serial.printf("-> ir led: %s\n", name(wanted));
+  } else {
+    Serial.printf("ir led: '%s' not learned, nothing sent\n", name(wanted));
+  }
+}
+
+// Captures from the IR receiver: shown on the page, and stored when learning.
+void readIr() {
+  uint32_t now = millis();
+  if (learning != Ac::Unknown && now - learnSince >= kLearnMs) {
+    Serial.printf("ir learn '%s': timed out\n", name(learning));
+    learning = Ac::Unknown;
+  }
+  if (!irrecv.decode(&irResult)) return;
+  uint16_t length = getCorrectedRawLength(&irResult);
+  lastIrSeen = typeToString(irResult.decode_type, irResult.repeat) + ", " +
+               String(irResult.bits) + " bits, " + String(length) + " timings";
+  Serial.printf("ir seen: %s\n", lastIrSeen.c_str());
+  if (learning == Ac::Unknown || irResult.repeat || length < 16) {
+    irrecv.resume();
+    return;
+  }
+  uint16_t* raw = resultToRawArray(&irResult);
+  std::vector<uint16_t>& sig = signalFor(learning);
+  sig.assign(raw, raw + length);
+  delete[] raw;
+  prefs.putBytes(signalKey(learning), sig.data(), sig.size() * sizeof(uint16_t));
+  Serial.printf("ir learn '%s': stored %u timings\n", name(learning), length);
+  learning = Ac::Unknown;
+  irrecv.resume();
 }
 
 void readFlipper() {
@@ -150,11 +242,9 @@ void readFlipper() {
       continue;
     }
     if (line == "ok on") {
-      confirmed = Ac::On;
+      markConfirmed(Ac::On);
     } else if (line == "ok off") {
-      confirmed = Ac::Off;
-      offSince = millis();
-      everOff = true;
+      markConfirmed(Ac::Off);
     }
     if (line.length()) Serial.printf("<- flipper: %s\n", line.c_str());
     line = "";
@@ -211,6 +301,21 @@ button{margin-top:16px;font-size:20px;width:100%;padding:10px}#msg{margin-top:12
 <button>Save</button>
 </form>
 <div id="msg"></div>
+<h3>IR module</h3>
+<p class="m">Sends through: <b id="tx">—</b>. Learned on: <span id="lon">—</span>, off: <span id="loff">—</span>.</p>
+<p class="m">Last seen by the receiver: <span id="seen">—</span> <b id="learning"></b></p>
+<div class="row">
+<button type="button" onclick="ir('learn_on')">Learn ON</button>
+<button type="button" onclick="ir('learn_off')">Learn OFF</button>
+</div>
+<div class="row">
+<button type="button" onclick="ir('test_on')">Test ON via LED</button>
+<button type="button" onclick="ir('test_off')">Test OFF via LED</button>
+</div>
+<div class="row">
+<button type="button" onclick="ir('use_flipper')">Use Flipper</button>
+<button type="button" onclick="ir('use_ir')">Use IR LED</button>
+</div>
 <script>
 const ac={on:"on",off:"off",unknown:"unknown"};
 let loaded=false;
@@ -229,6 +334,11 @@ async function poll(){
       :s.window==="unknown"?"auto-off only until the clock syncs"
       :"auto-on and auto-off";
     clock.textContent=s.time==null?"clock not synced":"time "+s.time;
+    tx.textContent=s.transmitter==="ir"?"IR LED":"Flipper";
+    lon.textContent=s.ir_on?s.ir_on+" timings":"not learned";
+    loff.textContent=s.ir_off?s.ir_off+" timings":"not learned";
+    seen.textContent=s.ir_seen;
+    learning.textContent=s.learning==="unknown"?"":"— press "+s.learning.toUpperCase()+" on the AC remote now";
     if(!loaded){
       on.value=s.on;off.value=s.off;automation.checked=s.automation;
       schedule.checked=s.schedule;start.value=s.start;end.value=s.end;loaded=true;
@@ -241,6 +351,7 @@ async function send(url,body,ok){
   poll();
 }
 function cmd(s){send("/ac",{state:s},s==="auto"?"Back to auto":"Sending "+s);}
+function ir(a){send("/ir",{action:a},"OK: "+a.replace("_"," "));}
 f.onsubmit=e=>{e.preventDefault();send("/settings",new FormData(f),"Saved");};
 poll();setInterval(poll,3000);
 </script></body></html>)html";
@@ -255,6 +366,11 @@ void handleStatus() {
                 ",\"humidity\":" + jsonNumber(roomHumidity) +
                 ",\"wanted\":\"" + name(wanted) + "\"" +
                 ",\"confirmed\":\"" + name(confirmed) + "\"" +
+                ",\"transmitter\":\"" + name(transmitter) + "\"" +
+                ",\"ir_on\":" + String(irSignal[0].size()) +
+                ",\"ir_off\":" + String(irSignal[1].size()) +
+                ",\"learning\":\"" + name(learning) + "\"" +
+                ",\"ir_seen\":\"" + lastIrSeen + "\"" +
                 ",\"on\":" + String(onAtC, 1) +
                 ",\"off\":" + String(offAtC, 1) +
                 ",\"resting_s\":" + String(restingSecondsLeft(millis())) +
@@ -326,6 +442,31 @@ void handleAc() {
   server.send(204);
 }
 
+void handleIr() {
+  String action = server.arg("action");
+  if (action == "learn_on" || action == "learn_off") {
+    learning = action == "learn_on" ? Ac::On : Ac::Off;
+    learnSince = millis();
+    Serial.printf("ir learn '%s': waiting for the remote\n", name(learning));
+  } else if (action == "test_on" || action == "test_off") {
+    Ac s = action == "test_on" ? Ac::On : Ac::Off;
+    if (!sendIr(s)) {
+      server.send(409, "text/plain", String("'") + name(s) + "' is not learned yet");
+      return;
+    }
+    Serial.printf("ir test: sent '%s' via LED\n", name(s));
+  } else if (action == "use_flipper" || action == "use_ir") {
+    transmitter = action == "use_ir" ? Transmitter::IrLed : Transmitter::Flipper;
+    prefs.putBool("tx_ir", transmitter == Transmitter::IrLed);
+    confirmed = Ac::Unknown;  // the new path has not sent anything yet
+    Serial.printf("transmitter: %s\n", name(transmitter));
+  } else {
+    server.send(400, "text/plain", "unknown action");
+    return;
+  }
+  server.send(204);
+}
+
 // Firmware update over HTTP (pio run -e ota -t upload). Plain HTTP from the
 // uploader to the ESP32, so it works across subnets and through the Mac's
 // firewall, unlike espota which needs the ESP32 to connect back.
@@ -361,6 +502,7 @@ void serviceWifi() {
     server.on("/status", handleStatus);
     server.on("/settings", HTTP_POST, handleSettings);
     server.on("/ac", HTTP_POST, handleAc);
+    server.on("/ir", HTTP_POST, handleIr);
     server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
     server.begin();
     MDNS.begin(kHostname);
@@ -381,6 +523,8 @@ void setup() {
   Serial.begin(115200);
   Serial2.begin(kFlipperBaud, SERIAL_8N1, kFlipperRxPin, kFlipperTxPin);
   dht.begin();
+  irsend.begin();
+  irrecv.enableIRIn();
 
   prefs.begin("cooler");
   onAtC = prefs.getFloat("on", kDefaultOnAtC);
@@ -389,6 +533,9 @@ void setup() {
   scheduleOn = prefs.getBool("sched", scheduleOn);
   startMin = prefs.getUShort("start", startMin);
   endMin = prefs.getUShort("end", endMin);
+  transmitter = prefs.getBool("tx_ir", false) ? Transmitter::IrLed : Transmitter::Flipper;
+  loadSignal(Ac::On);
+  loadSignal(Ac::Off);
   Serial.printf("thermostat: on at %.1f C, off at %.1f C\n", onAtC, offAtC);
   configTzTime(kTimezone, "pool.ntp.org", "time.google.com");  // syncs once Wi-Fi is up
 
@@ -406,6 +553,7 @@ void setup() {
 void loop() {
   readFlipper();
   readUsb();
+  readIr();
   serviceWifi();
   uint32_t now = millis();
 
