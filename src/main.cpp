@@ -16,6 +16,8 @@
 #include <IRremoteESP8266.h>
 #include <IRsend.h>
 #include <IRutils.h>
+#include <UniversalTelegramBot.h>
+#include <WiFiClientSecure.h>
 #include <Update.h>
 #include <DHT.h>
 #include <ESPmDNS.h>
@@ -329,11 +331,7 @@ async function poll(){
     if(s.wanted!==s.confirmed) a+=" → "+ac[s.wanted]+" (sending)";
     document.getElementById("ac").textContent=a;
     rest.textContent=s.resting_s?"compressor rest "+s.resting_s+" s":"";
-    mode.textContent=s.manual_s?"manual for "+Math.ceil(s.manual_s/60)+" more min, then auto"
-      :!s.automation?"automation off"
-      :s.window==="out"?"auto-off only; auto-on from "+s.start
-      :s.window==="unknown"?"auto-off only until the clock syncs"
-      :"auto-on and auto-off";
+    mode.textContent=s.mode;
     clock.textContent=s.time==null?"clock not synced":"time "+s.time;
     tx.textContent=s.transmitter==="ir"?"IR LED":"Flipper";
     lon.textContent=s.ir_on?s.ir_on+" timings":"not learned";
@@ -361,6 +359,85 @@ String jsonNumber(float v) {
   return isnan(v) ? String("null") : String(v, 1);
 }
 
+// ---- shared by the web page and the Telegram bot ----
+
+String modeText(int minutes) {
+  uint32_t manualS = manualSecondsLeft(millis());
+  if (manualS) return "manual for " + String((manualS + 59) / 60) + " more min, then auto";
+  if (!automation) return "automation off";
+  Window w = scheduleWindow(minutes);
+  if (w == Window::Out) return "auto-off only; auto-on from " + hhmm(startMin);
+  if (w == Window::Unknown) return "auto-off only until the clock syncs";
+  return "auto-on and auto-off";
+}
+
+String statusText() {
+  int minutes = localMinutes();
+  uint32_t restS = restingSecondsLeft(millis());
+  String s = isnan(roomTemp) ? String("Temperature: no reading yet\n")
+                             : "Temperature: " + String(roomTemp, 1) + " °C, humidity " +
+                                   String(roomHumidity, 0) + "%\n";
+  s += String("AC: ") + name(confirmed);
+  if (wanted != confirmed) s += String(" → ") + name(wanted) + " (sending)";
+  s += "\nMode: " + modeText(minutes);
+  s += "\nOn at " + String(onAtC, 1) + " °C, off at " + String(offAtC, 1) + " °C";
+  s += "\nSchedule: " + (scheduleOn ? hhmm(startMin) + "–" + hhmm(endMin) : String("off"));
+  s += "\nTime: " + (minutes < 0 ? String("not synced") : hhmm(minutes));
+  if (restS) s += "\nCompressor rest: " + String(restS) + " s";
+  return s;
+}
+
+// Validators return an empty string when the value is acceptable.
+String checkThresholds(float on, float off) {
+  if (off >= kMinThresholdC && on <= kMaxThresholdC && on - off >= kMinGapC) return "";
+  return String("Need ") + String(kMinThresholdC, 0) + " ≤ off, on ≤ " +
+         String(kMaxThresholdC, 0) + ", on − off ≥ " + String(kMinGapC, 1) + " °C";
+}
+
+void saveThresholds(float on, float off) {
+  onAtC = on;
+  offAtC = off;
+  prefs.putFloat("on", onAtC);
+  prefs.putFloat("off", offAtC);
+  Serial.printf("thresholds: on %.1f C, off %.1f C\n", onAtC, offAtC);
+}
+
+void saveSchedule(bool enabled, uint16_t start, uint16_t end) {
+  scheduleOn = enabled;
+  startMin = start;
+  endMin = end;
+  prefs.putBool("sched", scheduleOn);
+  prefs.putUShort("start", startMin);
+  prefs.putUShort("end", endMin);
+  Serial.printf("schedule %d %s-%s\n", scheduleOn, hhmm(startMin).c_str(), hhmm(endMin).c_str());
+}
+
+void saveAutomation(bool enabled) {
+  automation = enabled;
+  prefs.putBool("auto", automation);
+  Serial.printf("automation %d\n", automation);
+}
+
+// state: "on", "off" (manual for kManualMs) or "auto". Returns an error or "".
+String applyManual(const String& state) {
+  if (state == "auto") {
+    manual = Ac::Unknown;
+    Serial.println("manual override cleared");
+    return "";
+  }
+  if (state != "on" && state != "off") return "state must be on, off or auto";
+  uint32_t now = millis();
+  if (state == "on" && restingSecondsLeft(now)) {
+    return "Compressor rest: " + String(restingSecondsLeft(now)) + " s left";
+  }
+  manual = state == "on" ? Ac::On : Ac::Off;
+  manualSince = now;
+  wanted = manual;
+  sendWanted();
+  Serial.printf("manual override: %s\n", name(manual));
+  return "";
+}
+
 void handleStatus() {
   int minutes = localMinutes();
   String json = "{\"temp\":" + jsonNumber(roomTemp) +
@@ -381,18 +458,17 @@ void handleStatus() {
                 ",\"start\":\"" + hhmm(startMin) + "\"" +
                 ",\"end\":\"" + hhmm(endMin) + "\"" +
                 ",\"time\":" + (minutes < 0 ? String("null") : "\"" + hhmm(minutes) + "\"") +
-                ",\"window\":\"" + name(scheduleWindow(minutes)) + "\"}";
+                ",\"window\":\"" + name(scheduleWindow(minutes)) + "\"" +
+                ",\"mode\":\"" + modeText(minutes) + "\"}";
   server.send(200, "application/json", json);
 }
 
 void handleSettings() {
   float on = server.arg("on").toFloat();
   float off = server.arg("off").toFloat();
-  if (!server.hasArg("on") || !server.hasArg("off") || off < kMinThresholdC ||
-      on > kMaxThresholdC || on - off < kMinGapC) {
-    server.send(400, "text/plain; charset=utf-8",
-                String("Need ") + String(kMinThresholdC, 0) + " ≤ off, on ≤ " +
-                    String(kMaxThresholdC, 0) + ", on − off ≥ " + String(kMinGapC, 1) + " °C");
+  String error = checkThresholds(on, off);
+  if (error.length()) {
+    server.send(400, "text/plain; charset=utf-8", error);
     return;
   }
   uint16_t start, end;
@@ -400,46 +476,18 @@ void handleSettings() {
     server.send(400, "text/plain", "Schedule needs two different times, HH:MM");
     return;
   }
-  onAtC = on;
-  offAtC = off;
-  automation = server.hasArg("automation");  // unchecked boxes are not submitted
-  scheduleOn = server.hasArg("schedule");
-  startMin = start;
-  endMin = end;
-  prefs.putFloat("on", onAtC);
-  prefs.putFloat("off", offAtC);
-  prefs.putBool("auto", automation);
-  prefs.putBool("sched", scheduleOn);
-  prefs.putUShort("start", startMin);
-  prefs.putUShort("end", endMin);
-  Serial.printf("settings: on %.1f C, off %.1f C, automation %d, schedule %d %s-%s\n", onAtC,
-                offAtC, automation, scheduleOn, hhmm(startMin).c_str(), hhmm(endMin).c_str());
+  saveThresholds(on, off);
+  saveAutomation(server.hasArg("automation"));  // unchecked boxes are not submitted
+  saveSchedule(server.hasArg("schedule"), start, end);
   server.send(204);
 }
 
 void handleAc() {
-  String state = server.arg("state");
-  if (state == "auto") {
-    manual = Ac::Unknown;
-    Serial.println("manual override cleared");
-    server.send(204);
+  String error = applyManual(server.arg("state"));
+  if (error.length()) {
+    server.send(409, "text/plain", error);
     return;
   }
-  if (state != "on" && state != "off") {
-    server.send(400, "text/plain", "state must be on, off or auto");
-    return;
-  }
-  uint32_t now = millis();
-  if (state == "on" && restingSecondsLeft(now)) {
-    server.send(409, "text/plain",
-                "Compressor rest: " + String(restingSecondsLeft(now)) + " s left");
-    return;
-  }
-  manual = state == "on" ? Ac::On : Ac::Off;
-  manualSince = now;
-  wanted = manual;
-  sendWanted();
-  Serial.printf("manual override: %s\n", name(manual));
   server.send(204);
 }
 
@@ -474,6 +522,110 @@ void handleIr() {
     return;
   }
   server.send(204);
+}
+
+// ---- Telegram bot ----
+// TELEGRAM_TOKEN and TELEGRAM_CHAT_IDS (comma-separated; group ids are negative)
+// come from secrets.ini. Without a token the bot is compiled out. Other chats only
+// get their chat id back, so it can be added to TELEGRAM_CHAT_IDS.
+#ifndef TELEGRAM_CHAT_IDS
+#define TELEGRAM_CHAT_IDS ""
+#endif
+constexpr uint32_t kTelegramPollMs = 3000;
+#ifdef TELEGRAM_TOKEN
+WiFiClientSecure telegramClient;
+UniversalTelegramBot bot(TELEGRAM_TOKEN, telegramClient);
+uint32_t lastTelegramPollAt = 0;
+#endif
+
+const char kTelegramHelp[] =
+    "/status – temperature and AC state\n"
+    "/on, /off – switch the AC now (holds 30 min), /auto – back to automation\n"
+    "/set 27.5 26.3 – turn on at / turn off at, °C\n"
+    "/schedule 00:00 12:00 – hours when auto-on is allowed; /schedule off\n"
+    "/automation on | off";
+
+bool telegramAllowed(const String& chatId) {
+  return String("," TELEGRAM_CHAT_IDS ",").indexOf("," + chatId + ",") >= 0;
+}
+
+void telegramNotify(const String& text) {
+#ifdef TELEGRAM_TOKEN
+  if (WiFi.status() != WL_CONNECTED) return;
+  String ids = TELEGRAM_CHAT_IDS;
+  for (int start = 0; start < (int)ids.length();) {
+    int comma = ids.indexOf(',', start);
+    if (comma < 0) comma = ids.length();
+    bot.sendMessage(ids.substring(start, comma), text, "");
+    start = comma + 1;
+  }
+#endif
+}
+
+String telegramCommand(const String& cmd, const String& args) {
+  if (cmd == "/status") return statusText();
+  if (cmd == "/on" || cmd == "/off" || cmd == "/auto") {
+    String error = applyManual(cmd.substring(1));
+    if (error.length()) return error;
+    return (cmd == "/auto" ? String("Back to automation.") : "Sent " + cmd.substring(1) + ".") +
+           "\n\n" + statusText();
+  }
+  if (cmd == "/set") {
+    float on, off;
+    if (sscanf(args.c_str(), "%f %f", &on, &off) != 2) return "Usage: /set 27.5 26.3";
+    String error = checkThresholds(on, off);
+    if (error.length()) return error;
+    saveThresholds(on, off);
+    return "On at " + String(onAtC, 1) + " °C, off at " + String(offAtC, 1) + " °C.";
+  }
+  if (cmd == "/schedule") {
+    if (args == "off") {
+      saveSchedule(false, startMin, endMin);
+      return "Schedule off: auto-on allowed at any time.";
+    }
+    uint16_t start, end;
+    int space = args.indexOf(' ');
+    if (space < 0 || !parseHhmm(args.substring(0, space), start) ||
+        !parseHhmm(args.substring(space + 1), end) || start == end) {
+      return "Usage: /schedule 00:00 12:00 or /schedule off";
+    }
+    saveSchedule(true, start, end);
+    return "Auto-on allowed " + hhmm(startMin) + "–" + hhmm(endMin) + "; auto-off works all day.";
+  }
+  if (cmd == "/automation") {
+    if (args != "on" && args != "off") return "Usage: /automation on | off";
+    saveAutomation(args == "on");
+    return automation ? "Automation on." : "Automation off: the AC is left alone.";
+  }
+  return kTelegramHelp;
+}
+
+void pollTelegram() {
+#ifdef TELEGRAM_TOKEN
+  uint32_t now = millis();
+  if (WiFi.status() != WL_CONNECTED || now - lastTelegramPollAt < kTelegramPollMs) return;
+  lastTelegramPollAt = now;
+  int count = bot.getUpdates(bot.last_message_received + 1);
+  for (int i = 0; i < count; ++i) {
+    const telegramMessage& msg = bot.messages[i];
+    String text = msg.text;
+    text.trim();
+    if (!text.startsWith("/")) continue;
+    int space = text.indexOf(' ');
+    String cmd = space < 0 ? text : text.substring(0, space);
+    String args = space < 0 ? "" : text.substring(space + 1);
+    args.trim();
+    int at = cmd.indexOf('@');  // groups send "/status@BotName"
+    if (at >= 0) cmd = cmd.substring(0, at);
+    cmd.toLowerCase();
+    if (!telegramAllowed(msg.chat_id)) {
+      bot.sendMessage(msg.chat_id, "This chat can't control the AC. Chat id: " + msg.chat_id, "");
+      continue;
+    }
+    Serial.printf("telegram %s: %s %s\n", msg.chat_id.c_str(), cmd.c_str(), args.c_str());
+    bot.sendMessage(msg.chat_id, telegramCommand(cmd, args), "");
+  }
+#endif
 }
 
 // Firmware update over HTTP (pio run -e ota -t upload). Plain HTTP from the
@@ -537,6 +689,9 @@ void setup() {
   // strongest drive (~40 mA instead of the default ~20 mA) for more range.
   gpio_set_drive_capability(static_cast<gpio_num_t>(kIrTxPin), GPIO_DRIVE_CAP_3);
   irrecv.enableIRIn();
+#ifdef TELEGRAM_TOKEN
+  telegramClient.setCACert(TELEGRAM_CERTIFICATE_ROOT);
+#endif
 
   prefs.begin("cooler");
   onAtC = prefs.getFloat("on", kDefaultOnAtC);
@@ -567,6 +722,7 @@ void loop() {
   readUsb();
   readIr();
   serviceWifi();
+  pollTelegram();
   uint32_t now = millis();
 
   if (wanted != Ac::Unknown && wanted != confirmed && now - lastSentAt >= kRetryMs) {
@@ -610,9 +766,17 @@ void loop() {
     Serial.printf("T %.1f, compressor resting %lus more\n", temp, restingSecondsLeft(now));
     return;
   }
-  if (target != wanted || (target == Ac::Off && cooledDown && manual == Ac::Unknown)) {
+  bool automatic = manual == Ac::Unknown;
+  if (target != wanted || (target == Ac::Off && cooledDown && automatic)) {
     wanted = target;
     sendWanted();
+    if (automatic) {
+      telegramNotify(String("AC turned ") + (wanted == Ac::On ? "on" : "off") + " automatically: " +
+                     String(temp, 1) + " °C (" +
+                     (wanted == Ac::On ? "on at " + String(onAtC, 1)
+                                       : "off at " + String(offAtC, 1)) +
+                     " °C)");
+    }
   }
   Serial.printf("T %.1f, AC wanted %s, confirmed %s\n", temp, name(wanted), name(confirmed));
 }
