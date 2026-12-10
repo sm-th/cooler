@@ -533,6 +533,9 @@ void setup() {
   Serial2.begin(kFlipperBaud, SERIAL_8N1, kFlipperRxPin, kFlipperTxPin);
   dht.begin();
   irsend.begin();
+  // The LED module has no transistor, so the GPIO itself powers the LED: use the
+  // strongest drive (~40 mA instead of the default ~20 mA) for more range.
+  gpio_set_drive_capability(static_cast<gpio_num_t>(kIrTxPin), GPIO_DRIVE_CAP_3);
   irrecv.enableIRIn();
 
   prefs.begin("cooler");
