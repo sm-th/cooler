@@ -539,11 +539,58 @@ uint32_t lastTelegramPollAt = 0;
 #endif
 
 const char kTelegramHelp[] =
-    "/status – temperature and AC state\n"
+    "/status – control panel with buttons\n"
     "/on, /off – switch the AC now (holds 30 min), /auto – back to automation\n"
     "/set 27.5 26.3 – turn on at / turn off at, °C\n"
     "/schedule 00:00 12:00 – hours when auto-on is allowed; /schedule off\n"
     "/automation on | off";
+
+constexpr float kButtonStepC = 0.5;
+
+String button(const String& text, const char* data) {
+  return "{\"text\":\"" + text + "\",\"callback_data\":\"" + data + "\"}";
+}
+
+// Inline keyboard under the status message; button labels show current values.
+String panelKeyboard() {
+  String schedule = scheduleOn ? hhmm(startMin) + "-" + hhmm(endMin) : String("off");
+  return "[[" + button("Turn on", "on") + "," + button("Turn off", "off") + "," +
+         button("Auto", "auto") + "],[" +
+         button("On at " + String(onAtC - kButtonStepC, 1), "on-") + "," +
+         button("On at " + String(onAtC + kButtonStepC, 1), "on+") + "],[" +
+         button("Off at " + String(offAtC - kButtonStepC, 1), "off-") + "," +
+         button("Off at " + String(offAtC + kButtonStepC, 1), "off+") + "],[" +
+         button(String("Automation: ") + (automation ? "on" : "off"), "automation") + "," +
+         button("Schedule: " + schedule, "schedule") + "],[" + button("Refresh", "refresh") + "]]";
+}
+
+// Handles a panel button; returns the short notice Telegram pops up.
+String telegramButton(const String& data) {
+  if (data == "on" || data == "off" || data == "auto") {
+    String error = applyManual(data);
+    if (error.length()) return error;
+    return data == "auto" ? "Back to automation" : "Sent " + data;
+  }
+  if (data == "on-" || data == "on+" || data == "off-" || data == "off+") {
+    float step = data.endsWith("+") ? kButtonStepC : -kButtonStepC;
+    float on = onAtC + (data.startsWith("on") ? step : 0);
+    float off = offAtC + (data.startsWith("off") ? step : 0);
+    String error = checkThresholds(on, off);
+    if (error.length()) return error;
+    saveThresholds(on, off);
+    return "On at " + String(onAtC, 1) + ", off at " + String(offAtC, 1);
+  }
+  if (data == "automation") {
+    saveAutomation(!automation);
+    return automation ? "Automation on" : "Automation off";
+  }
+  if (data == "schedule") {
+    saveSchedule(!scheduleOn, startMin, endMin);
+    return scheduleOn ? "Auto-on only " + hhmm(startMin) + "-" + hhmm(endMin)
+                      : String("Auto-on at any time");
+  }
+  return "";  // refresh
+}
 
 bool telegramAllowed(const String& chatId) {
   return String("," TELEGRAM_CHAT_IDS ",").indexOf("," + chatId + ",") >= 0;
@@ -563,7 +610,6 @@ void telegramNotify(const String& text) {
 }
 
 String telegramCommand(const String& cmd, const String& args) {
-  if (cmd == "/status") return statusText();
   if (cmd == "/on" || cmd == "/off" || cmd == "/auto") {
     String error = applyManual(cmd.substring(1));
     if (error.length()) return error;
@@ -608,6 +654,17 @@ void pollTelegram() {
   int count = bot.getUpdates(bot.last_message_received + 1);
   for (int i = 0; i < count; ++i) {
     const telegramMessage& msg = bot.messages[i];
+    if (!telegramAllowed(msg.chat_id)) {
+      bot.sendMessage(msg.chat_id, "This chat can't control the AC. Chat id: " + msg.chat_id, "");
+      continue;
+    }
+    if (msg.type == "callback_query") {  // a panel button: update that message in place
+      Serial.printf("telegram %s: button %s\n", msg.chat_id.c_str(), msg.text.c_str());
+      bot.answerCallbackQuery(msg.query_id, telegramButton(msg.text));
+      bot.sendMessageWithInlineKeyboard(msg.chat_id, statusText(), "", panelKeyboard(),
+                                        msg.message_id);
+      continue;
+    }
     String text = msg.text;
     text.trim();
     if (!text.startsWith("/")) continue;
@@ -618,12 +675,12 @@ void pollTelegram() {
     int at = cmd.indexOf('@');  // groups send "/status@BotName"
     if (at >= 0) cmd = cmd.substring(0, at);
     cmd.toLowerCase();
-    if (!telegramAllowed(msg.chat_id)) {
-      bot.sendMessage(msg.chat_id, "This chat can't control the AC. Chat id: " + msg.chat_id, "");
-      continue;
-    }
     Serial.printf("telegram %s: %s %s\n", msg.chat_id.c_str(), cmd.c_str(), args.c_str());
-    bot.sendMessage(msg.chat_id, telegramCommand(cmd, args), "");
+    if (cmd == "/status" || cmd == "/start") {
+      bot.sendMessageWithInlineKeyboard(msg.chat_id, statusText(), "", panelKeyboard());
+    } else {
+      bot.sendMessage(msg.chat_id, telegramCommand(cmd, args), "");
+    }
   }
 #endif
 }
