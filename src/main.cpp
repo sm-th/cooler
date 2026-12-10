@@ -33,7 +33,7 @@ constexpr uint8_t kIrRxPin = 19;        // IR receiver module S
 constexpr uint16_t kIrCaptureSize = 1024;  // AC frames are long
 constexpr uint8_t kIrFrameGapMs = 50;      // AC frames have longer gaps than TV remotes
 constexpr uint16_t kIrCarrierKhz = 38;
-constexpr uint32_t kLearnMs = 30 * 1000;   // how long "learn" waits for a remote press
+constexpr uint32_t kLearnMs = 2 * 60 * 1000;  // how long each learn step waits for a press
 
 constexpr float kDefaultOnAtC = 27.4;
 constexpr float kDefaultOffAtC = 26.6;
@@ -229,7 +229,9 @@ void readIr() {
   delete[] raw;
   prefs.putBytes(signalKey(learning), sig.data(), sig.size() * sizeof(uint16_t));
   Serial.printf("ir learn '%s': stored %u timings\n", name(learning), length);
-  learning = Ac::Unknown;
+  // One learn session takes two presses: first ON, then OFF, each with its own timeout.
+  learning = learning == Ac::On ? Ac::Off : Ac::Unknown;
+  learnSince = millis();
   irrecv.resume();
 }
 
@@ -305,8 +307,7 @@ button{margin-top:16px;font-size:20px;width:100%;padding:10px}#msg{margin-top:12
 <p class="m">Sends through: <b id="tx">—</b>. Learned on: <span id="lon">—</span>, off: <span id="loff">—</span>.</p>
 <p class="m">Last seen by the receiver: <span id="seen">—</span> <b id="learning"></b></p>
 <div class="row">
-<button type="button" onclick="ir('learn_on')">Learn ON</button>
-<button type="button" onclick="ir('learn_off')">Learn OFF</button>
+<button type="button" onclick="ir('learn')">Learn: press ON, then OFF on the remote</button>
 </div>
 <div class="row">
 <button type="button" onclick="ir('test_on')">Test ON via LED</button>
@@ -444,10 +445,10 @@ void handleAc() {
 
 void handleIr() {
   String action = server.arg("action");
-  if (action == "learn_on" || action == "learn_off") {
-    learning = action == "learn_on" ? Ac::On : Ac::Off;
+  if (action == "learn") {
+    learning = Ac::On;
     learnSince = millis();
-    Serial.printf("ir learn '%s': waiting for the remote\n", name(learning));
+    Serial.println("ir learn: waiting for ON, then OFF");
   } else if (action == "test_on" || action == "test_off") {
     Ac s = action == "test_on" ? Ac::On : Ac::Off;
     if (!sendIr(s)) {
