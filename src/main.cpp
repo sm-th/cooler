@@ -5,12 +5,12 @@
 //  - an IR LED module on the ESP32, with signals learned from the remote through
 //    an IR receiver module (no acknowledgement: IR is one-way).
 //
-// Wi-Fi: joins WIFI_SSID / WIFI_PASSWORD from secrets.ini when built with them;
-// otherwise, or when that network is unreachable, it opens the access point
-// "cooler-setup" to pick a network from a phone. Then http://cooler.local/ (or
-// the IP shown on the Flipper / USB log) shows the status and lets you change
-// the thresholds, the automation switch and the night schedule, all kept across
-// reboots. Local time comes from NTP.
+// Wi-Fi: joins the last saved network. When it can't (a new place, or the router
+// is down at boot) it opens the open access point "cooler-setup": join it from a
+// phone and pick the network; the saved one keeps being retried meanwhile. Once
+// online the IP is posted to Telegram; http://<ip>/ shows the status and lets you
+// change the thresholds, the automation switch and the night schedule, all kept
+// across reboots. Local time comes from NTP.
 #include <Arduino.h>
 #include <IRrecv.h>
 #include <IRremoteESP8266.h>
@@ -47,6 +47,7 @@ constexpr uint32_t kMinOffMs = 3 * 60 * 1000;  // compressor rest before restart
 constexpr uint32_t kReadIntervalMs = 2000;     // DHT11 needs >= 1 s between reads
 constexpr uint32_t kRetryMs = 10 * 1000;       // resend until the Flipper acknowledges
 constexpr uint32_t kAnnounceMs = 60 * 1000;    // repeat the IP to the Flipper screen
+constexpr uint32_t kWifiRetryMs = 60 * 1000;   // retry the saved network while the portal is up
 constexpr size_t kWindow = 5;                  // median filter against DHT11 glitches
 constexpr uint32_t kManualMs = 30 * 60 * 1000; // a web on/off overrides the thermostat this long
 constexpr const char* kHostname = "cooler";
@@ -62,6 +63,8 @@ WiFiManager wifiManager;
 WebServer server(80);
 bool serverStarted = false;
 uint32_t lastAnnounceAt = 0;
+uint32_t lastWifiRetryAt = 0;
+bool announcedOnline = false;  // "Online: http://<ip>/" goes to Telegram once per boot
 IRsend irsend(kIrTxPin);
 IRrecv irrecv(kIrRxPin, kIrCaptureSize, kIrFrameGapMs, true);
 decode_results irResult;
@@ -753,7 +756,16 @@ void handleUpdateDone() {
 
 void serviceWifi() {
   wifiManager.process();
-  if (WiFi.status() != WL_CONNECTED) return;
+  uint32_t now = millis();
+  if (WiFi.status() != WL_CONNECTED) {
+    if (wifiManager.getConfigPortalActive() && wifiManager.getWiFiIsSaved() &&
+        now - lastWifiRetryAt >= kWifiRetryMs) {
+      lastWifiRetryAt = now;
+      WiFi.begin();  // the saved network, in case it came back
+    }
+    return;
+  }
+  if (wifiManager.getConfigPortalActive()) wifiManager.stopConfigPortal();
   if (!serverStarted) {
     server.on("/", [] { server.send_P(200, "text/html; charset=utf-8", kPage); });
     server.on("/status", handleStatus);
@@ -767,7 +779,10 @@ void serviceWifi() {
     serverStarted = true;
   }
   server.handleClient();
-  uint32_t now = millis();
+  if (!announcedOnline) {
+    telegramNotify("Online: http://" + WiFi.localIP().toString() + "/ (Wi-Fi " + WiFi.SSID() + ")");
+    announcedOnline = true;
+  }
   if (lastAnnounceAt == 0 || now - lastAnnounceAt >= kAnnounceMs) {
     String ip = WiFi.localIP().toString();
     Serial.printf("web: http://%s/ or http://%s.local/\n", ip.c_str(), kHostname);
@@ -805,9 +820,7 @@ void setup() {
   WiFi.setHostname(kHostname);
   wifiManager.setConfigPortalBlocking(false);  // the thermostat must keep running without Wi-Fi
   wifiManager.setTitle("Air conditioner");
-#if defined(WIFI_SSID) && defined(WIFI_PASSWORD)
-  wifiManager.preloadWiFi(WIFI_SSID, WIFI_PASSWORD);
-#endif
+  wifiManager.setConnectTimeout(15);  // don't hold up the thermostat long at boot
   if (!wifiManager.autoConnect(kSetupAp)) {
     Serial.printf("wifi: join the '%s' network to set up Wi-Fi\n", kSetupAp);
   }
