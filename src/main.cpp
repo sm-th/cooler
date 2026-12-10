@@ -456,6 +456,14 @@ void handleIr() {
       return;
     }
     Serial.printf("ir test: sent '%s' via LED\n", name(s));
+  } else if (action == "glow") {
+    // 5 s of continuous 38 kHz carrier: easy to spot with a phone camera,
+    // unlike a ~0.1 s remote frame. Duty-cycled, so safe for an unresistored LED.
+    irrecv.disableIRIn();
+    for (int i = 0; i < 100; ++i) irsend.mark(50000);
+    irsend.space(0);
+    irrecv.enableIRIn();
+    Serial.println("ir test: 5 s glow");
   } else if (action == "use_flipper" || action == "use_ir") {
     transmitter = action == "use_ir" ? Transmitter::IrLed : Transmitter::Flipper;
     prefs.putBool("tx_ir", transmitter == Transmitter::IrLed);
