@@ -57,7 +57,7 @@ constexpr size_t kWindow = 5;                  // median filter against DHT11 gl
 constexpr uint32_t kManualMs = 30 * 60 * 1000; // a web on/off overrides the thermostat this long
 constexpr const char* kHostname = "cooler";
 constexpr const char* kSetupAp = "cooler-setup";
-constexpr const char* kDefaultTimezone = "UTC0";  // POSIX TZ; changeable on the web page
+constexpr const char* kDefaultTimezone = "UTC0";  // POSIX TZ; set yours on the web page
 constexpr const char* kWebUser = "admin";           // user name for the optional web password
 
 enum class Ac { Unknown, On, Off };
@@ -348,7 +348,7 @@ button{margin-top:16px;font-size:20px;width:100%;padding:10px}#msg{margin-top:12
 <label>Telegram chat ids allowed to control (comma-separated)</label><input name="tg_chats" id="tgchats">
 <label>Password for the "cooler-setup" Wi-Fi, 8+ characters <span class="m" id="apset"></span></label><input name="ap_pass" type="password" autocomplete="off">
 <label>Password for this page, user "admin" <span class="m" id="webset"></span></label><input name="web_pass" type="password" autocomplete="off">
-<label>Time zone (POSIX TZ, e.g. UTC0)</label><input name="tz" id="tz">
+<label>Time zone (POSIX TZ, e.g. UTC0 or CET-1CEST,M3.5.0,M10.5.0/3)</label><input name="tz" id="tz">
 <button>Save setup</button>
 </form>
 <script>
@@ -885,12 +885,10 @@ void handleSetup() {
     webPassword = webPass == "-" ? "" : webPass;
     prefs.putString("web_pass", webPassword);
   }
-  if (tz != timeZone) {
-    timeZone = tz;
-    prefs.putString("tz", timeZone);
-    setenv("TZ", timeZone.c_str(), 1);
-    tzset();
-  }
+  timeZone = tz;
+  prefs.putString("tz", timeZone);
+  setenv("TZ", timeZone.c_str(), 1);
+  tzset();
   Serial.println("setup saved");
   server.send(204);
 }
