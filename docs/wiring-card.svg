@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1350" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+  <title>cooler wiring card</title>
+  <style>
+    .box { fill: #f6f8fa; stroke: #57606a; stroke-width: 2; }
+    .h { font-weight: 700; fill: #24292f; }
+    .t { fill: #24292f; }
+    .m { fill: #57606a; }
+    .w { fill: none; stroke-width: 6; stroke-linejoin: round; stroke-linecap: round; }
+    .v33 { stroke: #d1242f; } .gnd { stroke: #57606a; } .d4 { stroke: #0969da; }
+    .d18 { stroke: #bf8700; } .d19 { stroke: #1a7f37; }
+  </style>
+  <rect width="1080" height="1350" fill="#ffffff"/>
+
+  <text class="h" x="540" y="88" font-size="48" text-anchor="middle">cooler · wiring</text>
+  <text class="m" x="540" y="134" font-size="26" text-anchor="middle">ESP32 DevKit + DHT11 + IR LED + IR receiver</text>
+
+  <!-- ESP32 -->
+  <rect class="box" x="140" y="180" width="800" height="150" rx="14"/>
+  <text class="h" x="540" y="236" font-size="32" text-anchor="middle">ESP32 DevKit</text>
+  <g class="t" font-size="24" text-anchor="middle" font-weight="600">
+    <text x="240" y="312">3V3</text><text x="400" y="312">GND</text><text x="560" y="312">D4</text>
+    <text x="720" y="312">D18</text><text x="880" y="312">D19</text>
+  </g>
+
+  <!-- modules -->
+  <rect class="box" x="60" y="600" width="300" height="170" rx="14"/>
+  <rect class="box" x="390" y="600" width="300" height="170" rx="14"/>
+  <rect class="box" x="720" y="600" width="300" height="170" rx="14"/>
+  <g class="t" font-size="22" text-anchor="middle" font-weight="600">
+    <text x="120" y="636">VCC</text><text x="210" y="636">GND</text><text x="300" y="636">DAT</text>
+    <text x="470" y="636">S</text><text x="540" y="636" class="m">·</text><text x="610" y="636">−</text>
+    <text x="780" y="636">+</text><text x="870" y="636">−</text><text x="960" y="636">S</text>
+  </g>
+  <g text-anchor="middle">
+    <text class="h" x="210" y="698" font-size="30">DHT11</text>
+    <text class="m" x="210" y="734" font-size="21">temperature sensor</text>
+    <text class="h" x="540" y="698" font-size="30">IR LED</text>
+    <text class="m" x="540" y="734" font-size="21">KY-005 · talks to the AC</text>
+    <text class="h" x="870" y="698" font-size="30">IR receiver</text>
+    <text class="m" x="870" y="734" font-size="21">KY-022 · learns the remote</text>
+  </g>
+
+  <!-- wires: each on its own level -->
+  <path class="w v33" d="M240,330 V370 M120,600 V370 H780 V600"/>
+  <path class="w gnd" d="M400,330 V410 M210,600 V410 H870 V600 M610,410 V600"/>
+  <path class="w d4" d="M560,330 V450 H300 V600"/>
+  <path class="w d18" d="M720,330 V490 H470 V600"/>
+  <path class="w d19" d="M880,330 V530 H960 V600"/>
+  <g fill="#24292f">
+    <circle cx="240" cy="330" r="7"/><circle cx="400" cy="330" r="7"/><circle cx="560" cy="330" r="7"/>
+    <circle cx="720" cy="330" r="7"/><circle cx="880" cy="330" r="7"/>
+    <circle cx="120" cy="600" r="7"/><circle cx="210" cy="600" r="7"/><circle cx="300" cy="600" r="7"/>
+    <circle cx="470" cy="600" r="7"/><circle cx="610" cy="600" r="7"/>
+    <circle cx="780" cy="600" r="7"/><circle cx="870" cy="600" r="7"/><circle cx="960" cy="600" r="7"/>
+    <circle cx="240" cy="370" r="6"/><circle cx="400" cy="410" r="6"/><circle cx="610" cy="410" r="6"/>
+  </g>
+
+  <!-- connection list -->
+  <text class="h" x="80" y="850" font-size="30">Connections</text>
+  <g font-size="27" class="t">
+    <line class="w v33" x1="80" y1="896" x2="130" y2="896"/><text x="150" y="905">DHT11 VCC</text><text x="560" y="905">→ 3V3</text>
+    <line class="w gnd" x1="80" y1="944" x2="130" y2="944"/><text x="150" y="953">DHT11 GND</text><text x="560" y="953">→ GND</text>
+    <line class="w d4" x1="80" y1="992" x2="130" y2="992"/><text x="150" y="1001">DHT11 DAT</text><text x="560" y="1001">→ D4</text>
+    <line class="w d18" x1="80" y1="1040" x2="130" y2="1040"/><text x="150" y="1049">IR LED S</text><text x="560" y="1049">→ D18</text>
+    <line class="w gnd" x1="80" y1="1088" x2="130" y2="1088"/><text x="150" y="1097">IR LED −</text><text x="560" y="1097">→ GND</text>
+    <line class="w v33" x1="80" y1="1136" x2="130" y2="1136"/><text x="150" y="1145">IR receiver +</text><text x="560" y="1145">→ 3V3</text>
+    <line class="w gnd" x1="80" y1="1184" x2="130" y2="1184"/><text x="150" y="1193">IR receiver −</text><text x="560" y="1193">→ GND</text>
+    <line class="w d19" x1="80" y1="1232" x2="130" y2="1232"/><text x="150" y="1241">IR receiver S</text><text x="560" y="1241">→ D19</text>
+  </g>
+
+  <g class="m" font-size="22">
+    <text x="80" y="1292">IR LED middle pin: not connected. Power modules from 3V3, never 5V.</text>
+    <text x="80" y="1326">github.com/sm-th/cooler</text>
+  </g>
+</svg>
