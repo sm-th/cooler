@@ -21,15 +21,14 @@
 #include <IRsend.h>
 #include <IRutils.h>
 #include <Preferences.h>
-#include <UniversalTelegramBot.h>
 #include <Update.h>
 #include <WebServer.h>
-#include <WiFiClientSecure.h>
 #include <WiFiManager.h>
 
 #include <algorithm>
 
 #include "ota.h"
+#include "telegram.h"
 #include "weather.h"
 
 constexpr uint32_t kNetworkTaskStack = 20 * 1024;  // TLS for Telegram, web server, Wi-Fi portal
@@ -87,6 +86,7 @@ decode_results irResult;
 std::vector<uint16_t> irSignal[2];  // [0] = on, [1] = off; raw mark/space timings in µs
 Ac learning = Ac::Unknown;           // which signal the next capture is stored as
 String lastChange = "none yet";      // last on/off command: what, when, by whom
+String telegramLast;  // last Telegram update handled, for /status (network task)
 void telegramNotify(const String& text);
 
 // Two tasks share the thermostat state: loop() runs the thermostat and nothing
@@ -554,7 +554,9 @@ void handleStatus() {
                 ",\"mode\":\"" + modeText(minutes) + "\"" +
                 ",\"version\":\"" + ota::version() + "\"" +
                 ",\"update\":\"" + ota::lastCheck() + "\"" +
-                ",\"heap\":" + String(ESP.getFreeHeap()) +
+                ",\"uptime_s\":" + String(millis() / 1000) + ",\"telegram_last\":\"" + telegramLast +
+                "\",\"telegram_error\":\"" + telegram::lastError() +
+                "\",\"heap\":" + String(ESP.getFreeHeap()) +
                 ",\"thermostat_ms\":" + String(millis() - lastThermostatPassAt) +
                 ",\"max_block\":" + String(ESP.getMaxAllocHeap()) +
                 ",\"tg_token_set\":" + (telegramToken.length() ? "true" : "false") +
@@ -637,9 +639,8 @@ void handleIr() {
 // token the bot is off. Other chats only get their chat id back, so it can be
 // added to the allowed list.
 constexpr uint32_t kTelegramPollMs = 3000;
-WiFiClientSecure telegramClient;
-UniversalTelegramBot bot("", telegramClient);
 uint32_t lastTelegramPollAt = 0;
+long lastUpdateId = 0;  // the last update handled; the next poll confirms it
 String deferredCommand;  // /update or /rollback, run after Telegram confirms receipt
 String deferredChat;
 
@@ -728,11 +729,7 @@ void telegramSend(const String& text, const String& keyboard) {
     int comma = telegramChats.indexOf(',', start);
     if (comma < 0) comma = telegramChats.length();
     String chat = telegramChats.substring(start, comma);
-    if (keyboard.length()) {
-      bot.sendMessageWithInlineKeyboard(chat, text, "", keyboard);
-    } else {
-      bot.sendMessage(chat, text, "");
-    }
+    telegram::send(chat, text, keyboard);
     start = comma + 1;
   }
 }
@@ -810,79 +807,85 @@ void pollTelegram() {
     return;
   }
   lastTelegramPollAt = now;
-  if (!telegramReachable && !(telegramReachable = bot.getMe())) return;
-  // Asking for updates after the last one also confirms the previous batch, so
-  // a command that reboots the device is not delivered again after the reboot.
-  int count = bot.getUpdates(bot.last_message_received + 1);
+  if (!telegramReachable && !(telegramReachable = telegram::getMe())) return;
+  // Asking for the update after the last one also confirms the last one, so a
+  // command that reboots the device is not delivered again after the reboot.
+  telegram::Update msg;
+  int got = telegram::next(lastUpdateId, msg);
   if (deferredCommand.length()) {
     String reply = deferredCommand == "/update" ? ota::checkNow(true) : ota::rollback();
     deferredCommand = "";
-    if (reply.length()) bot.sendMessage(deferredChat, reply, "");
+    if (reply.length()) telegram::send(deferredChat, reply);
     if (ota::busy()) {
       // Free Telegram's TLS session for the download; polling resumes afterwards
-      // and this batch is delivered again then.
-      telegramClient.stop();
+      // and the update just fetched is delivered again then.
+      telegram::stop();
       return;
     }
   }
-  for (int i = 0; i < count; ++i) {
-    const telegramMessage& msg = bot.messages[i];
-    if (!telegramAllowed(msg.chat_id)) {
-      bot.sendMessage(msg.chat_id, "🔒 This chat can't control the AC. Chat id: " + msg.chat_id, "");
-      continue;
+  if (got != 1) return;
+  lastUpdateId = msg.id;
+  telegramLast = String(msg.id) + (msg.button ? " button " + msg.text : String(" message"));
+  if (msg.tooLong) {
+    Serial.printf("telegram: update %ld too long to read, skipped\n", msg.id);
+    return;
+  }
+  if (!msg.chatId.length()) return;  // not a message or a button press
+  if (!telegramAllowed(msg.chatId)) {
+    telegram::send(msg.chatId, "🔒 This chat can't control the AC. Chat id: " + msg.chatId);
+    return;
+  }
+  if (msg.button && msg.text == "update") {  // "Install update" under an announcement
+    Serial.printf("telegram %s: button update\n", msg.chatId.c_str());
+    telegram::answer(msg.queryId, "⬇️ Installing...");
+    deferredCommand = "/update";
+    deferredChat = msg.chatId;
+    telegram::send(msg.chatId, "🔎 Checking for updates...");
+    return;
+  }
+  if (msg.button) {  // a panel button: update that message in place
+    Serial.printf("telegram %s: button %s\n", msg.chatId.c_str(), msg.text.c_str());
+    String toast, text, keyboard;
+    {
+      StateLock lock;
+      toast = telegramButton(msg.text, msg.from);
+      text = statusText();
+      keyboard = panelKeyboard();
     }
-    if (msg.type == "callback_query" && msg.text == "update") {  // "Install update" under an announcement
-      Serial.printf("telegram %s: button update\n", msg.chat_id.c_str());
-      bot.answerCallbackQuery(msg.query_id, "⬇️ Installing...");
-      deferredCommand = "/update";
-      deferredChat = msg.chat_id;
-      bot.sendMessage(msg.chat_id, "🔎 Checking for updates...", "");
-      continue;
+    telegram::answer(msg.queryId, toast);
+    telegram::send(msg.chatId, text, keyboard, msg.messageId);
+    return;
+  }
+  String text = msg.text;
+  text.trim();
+  if (!text.startsWith("/")) return;
+  int space = text.indexOf(' ');
+  String cmd = space < 0 ? text : text.substring(0, space);
+  String args = space < 0 ? "" : text.substring(space + 1);
+  args.trim();
+  int at = cmd.indexOf('@');  // groups send "/status@BotName"
+  if (at >= 0) cmd = cmd.substring(0, at);
+  cmd.toLowerCase();
+  Serial.printf("telegram %s: %s %s\n", msg.chatId.c_str(), cmd.c_str(), args.c_str());
+  if (cmd == "/update" || cmd == "/rollback") {
+    deferredCommand = cmd;
+    deferredChat = msg.chatId;
+    telegram::send(msg.chatId, cmd == "/update" ? "🔎 Checking for updates..." : "↩️ Rolling back...");
+  } else if (cmd == "/status" || cmd == "/start") {
+    String status, keyboard;
+    {
+      StateLock lock;
+      status = statusText();
+      keyboard = panelKeyboard();
     }
-    if (msg.type == "callback_query") {  // a panel button: update that message in place
-      Serial.printf("telegram %s: button %s\n", msg.chat_id.c_str(), msg.text.c_str());
-      String toast, text, keyboard;
-      {
-        StateLock lock;
-        toast = telegramButton(msg.text, msg.from_name);
-        text = statusText();
-        keyboard = panelKeyboard();
-      }
-      bot.answerCallbackQuery(msg.query_id, toast);
-      bot.sendMessageWithInlineKeyboard(msg.chat_id, text, "", keyboard, msg.message_id);
-      continue;
+    telegram::send(msg.chatId, status, keyboard);
+  } else {
+    String reply;
+    {
+      StateLock lock;
+      reply = telegramCommand(cmd, args, msg.from);
     }
-    String text = msg.text;
-    text.trim();
-    if (!text.startsWith("/")) continue;
-    int space = text.indexOf(' ');
-    String cmd = space < 0 ? text : text.substring(0, space);
-    String args = space < 0 ? "" : text.substring(space + 1);
-    args.trim();
-    int at = cmd.indexOf('@');  // groups send "/status@BotName"
-    if (at >= 0) cmd = cmd.substring(0, at);
-    cmd.toLowerCase();
-    Serial.printf("telegram %s: %s %s\n", msg.chat_id.c_str(), cmd.c_str(), args.c_str());
-    if (cmd == "/update" || cmd == "/rollback") {
-      deferredCommand = cmd;
-      deferredChat = msg.chat_id;
-      bot.sendMessage(msg.chat_id, cmd == "/update" ? "🔎 Checking for updates..." : "↩️ Rolling back...", "");
-    } else if (cmd == "/status" || cmd == "/start") {
-      String text, keyboard;
-      {
-        StateLock lock;
-        text = statusText();
-        keyboard = panelKeyboard();
-      }
-      bot.sendMessageWithInlineKeyboard(msg.chat_id, text, "", keyboard);
-    } else {
-      String reply;
-      {
-        StateLock lock;
-        reply = telegramCommand(cmd, args, msg.from_name);
-      }
-      if (reply.length()) bot.sendMessage(msg.chat_id, reply, "");
-    }
+    if (reply.length()) telegram::send(msg.chatId, reply);
   }
 }
 
@@ -964,7 +967,7 @@ void handleSetup() {
   if (token.length()) {
     telegramToken = token == "-" ? "" : token;
     prefs.putString("tg_token", telegramToken);
-    bot.updateToken(telegramToken);
+    telegram::setToken(telegramToken);
     telegramReachable = false;
   }
   telegramChats = chats;
@@ -1049,8 +1052,7 @@ void setup() {
   telegramChats = prefs.getString("tg_chats");
   weatherLocation = prefs.getString("loc");
   weather::setLocation(weatherLocation);
-  telegramClient.setCACert(TELEGRAM_CERTIFICATE_ROOT);
-  bot.updateToken(telegramToken);
+  telegram::setToken(telegramToken);
   configTzTime(timeZone.c_str(), "pool.ntp.org", "time.google.com");  // syncs once Wi-Fi is up
 
   Serial2.begin(kFlipperBaud, SERIAL_8N1, kFlipperRxPin, kFlipperTxPin);

@@ -44,7 +44,9 @@ should stay in single milliseconds.
 
 | File | |
 |---|---|
-| `src/main.cpp` | thermostat, IR, web page, Telegram bot, Wi-Fi, setup |
+| `src/main.cpp` | thermostat, IR, web page, Telegram commands, Wi-Fi, setup |
+| `src/telegram.cpp`, `src/telegram.h` | Bot API client: reads every reply to its end, any size |
+| `src/weather.cpp`, `src/weather.h` | optional outdoor weather from Open-Meteo |
 | `src/ota.cpp`, `src/ota.h` | update checks, signed downloads, self-test, rollback |
 | `src/ota_key.h` | public half of the release signing key |
 | `scripts/version.py` | bakes `git describe` into `FW_VERSION` |
