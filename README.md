@@ -20,8 +20,9 @@ rollback, so a device in another country can be fixed without a cable.
   the AC is switched, saying who or what did it. Works through any NAT.
 - **Wi-Fi setup portal.** In a new place the device opens the `cooler-setup` network;
   pick the local Wi-Fi from a phone. The saved network keeps being retried.
-- **Remote updates.** Pulls signed releases from GitHub; a new version must pass a
-  self-test or the device returns to the previous one. Crash loops start a safe mode.
+- **Remote updates.** Announces signed releases from GitHub and installs them on
+  `/update`, without ever pausing the thermostat; a new version must pass a
+  self-test or the device returns to the previous one.
 
 ## Hardware
 
@@ -99,17 +100,20 @@ major. On every push to `master`, release-please keeps a release PR with the nex
 version and changelog; merging it tags `vX.Y.Z`, and `.github/workflows/release.yml`
 builds that tag, signs it with the release key and attaches `firmware.bin` and
 `manifest.json` to the release. Devices check `releases/latest/download/manifest.json`
-at boot and every 15 minutes, and immediately on `/update`.
+at boot and every 15 minutes and announce a newer version in Telegram; nothing is
+installed until someone sends `/update`.
 
+- The thermostat comes first: it runs on every pass of the main loop, before any
+  networking, and the download runs in a separate task while it keeps working.
 - The image is streamed into the idle app slot and only made bootable once its
   SHA-256 matches the manifest and the ECDSA P-256 signature verifies against the
   public key in `src/ota_key.h`.
 - The new version boots on probation. Within 3 minutes it must connect to Wi-Fi,
   reach the update server and reach Telegram; otherwise, or if it crashes first, the
-  bootloader returns to the previous version, the bot reports it, and that version
-  isn't installed again automatically (`/update` still forces it).
-- Three quick reboots in a row start **safe mode**: no sensor, IR or automation,
-  only Wi-Fi, the web page, Telegram and updates, checked every 5 minutes.
+  bootloader returns to the previous version and the bot reports it.
+- If the device crashes during a download, it reports that after the reboot and
+  waits for another `/update`; repeated quick reboots are reported too, with
+  `/rollback` as the way back.
 
 ### Signing key for your own fork
 

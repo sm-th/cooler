@@ -1,11 +1,13 @@
-// Over-the-internet firmware updates with rollback.
+// Over-the-internet firmware updates with rollback. Updates never get in the
+// way of the thermostat: nothing is installed without /update, the download
+// runs in its own task, and the thermostat keeps running whatever happens.
 //
-// The device pulls a signed manifest (OTA_MANIFEST_URL, GitHub Releases by
-// default), so it works behind any NAT. A new image boots "pending verify": it
-// must reach Wi-Fi, the manifest and Telegram within kSelfTestMs, otherwise the
-// bootloader returns to the previous image and that version is remembered as bad.
-// Three quick reboots in a row start safe mode: only networking, Telegram and
-// updates run, so a broken thermostat can still be fixed remotely.
+// The device polls a signed manifest (OTA_MANIFEST_URL, GitHub Releases by
+// default), so it works behind any NAT, and announces new versions on Telegram.
+// /update downloads one into the idle app slot and reboots only after the
+// SHA-256 and the ECDSA signature check out. The new image boots on probation:
+// it must reach Wi-Fi, the update server and Telegram within 3 minutes, or the
+// bootloader returns to the previous image.
 #pragma once
 #include <Arduino.h>
 #include <functional>
@@ -15,24 +17,23 @@ namespace ota {
 using Notify = std::function<void(const String&)>;
 
 // Call first thing in setup(). `notify` posts to Telegram; messages raised
-// before Wi-Fi is up are held until loop() sees a connection.
+// before Wi-Fi is up are held until loop() sees a connection. Only ever called
+// from the loop task.
 void begin(Notify notify);
 
-// Call every loop(). Runs the self-test, periodic manifest checks, and the
-// crash-loop counter reset.
+// Call every loop(): self-test, periodic checks, finishing a background install.
 void loop(bool wifiUp, bool telegramUp);
 
-// Checks the manifest now. `explicitRequest` (the /update command) also
-// installs a version previously rolled back from. Returns a one-line result;
-// on a successful install the device reboots instead of returning.
-String checkNow(bool explicitRequest);
+// Checks the manifest now. With `install`, starts downloading a newer version
+// in the background (the device reboots into it once verified). Returns a
+// one-line result.
+String checkNow(bool install);
 
 // Boots the other app slot (the previous version) and marks the running one bad.
 String rollback();
 
-bool safeMode();
 String version();
-String statusText();
 String lastCheck();  // result of the latest manifest check, one line
+String statusText();
 
 }  // namespace ota

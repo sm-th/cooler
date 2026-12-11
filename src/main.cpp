@@ -31,6 +31,10 @@
 
 #include "ota.h"
 
+// The loop task runs TLS sessions (Telegram, update downloads) on top of the web
+// server and IR code; the default 8 KB stack is too tight for that.
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+
 constexpr uint8_t kDhtPin = 4;          // DHT11 DAT
 constexpr uint8_t kFlipperRxPin = 16;   // RX2 <- Flipper pin 13 (TX)
 constexpr uint8_t kFlipperTxPin = 17;   // TX2 -> Flipper pin 14 (RX)
@@ -370,7 +374,7 @@ async function poll(){
     loff.textContent=s.ir_off?s.ir_off+" timings":"not learned";
     seen.textContent=s.ir_seen;
     learning.textContent=s.learning==="unknown"?"":"— press "+s.learning.toUpperCase()+" on the AC remote now";
-    ver.textContent="v"+s.version+(s.safe_mode?" — SAFE MODE":"");
+    ver.textContent="v"+s.version+" · "+s.update;
     if(!loaded){
       on.value=s.on;off.value=s.off;automation.checked=s.automation;
       schedule.checked=s.schedule;start.value=s.start;end.value=s.end;
@@ -422,7 +426,7 @@ String statusText() {
   s += "\nTime: " + (minutes < 0 ? String("not synced") : hhmm(minutes));
   if (restS) s += "\nCompressor rest: " + String(restS) + " s";
   s += "\nLast change: " + lastChange;
-  s += "\nFirmware v" + ota::version() + (ota::safeMode() ? " – SAFE MODE" : "");
+  s += "\nFirmware v" + ota::version();
   return s;
 }
 
@@ -501,13 +505,6 @@ bool authorized() {
   return false;
 }
 
-// Safe mode runs no sensor, IR or automation: refuse requests that need them.
-bool refusedInSafeMode() {
-  if (!ota::safeMode()) return false;
-  server.send(503, "text/plain", "Safe mode: only status, setup and updates work");
-  return true;
-}
-
 void handleStatus() {
   if (!authorized()) return;
   int minutes = localMinutes();
@@ -533,7 +530,6 @@ void handleStatus() {
                 ",\"mode\":\"" + modeText(minutes) + "\"" +
                 ",\"version\":\"" + ota::version() + "\"" +
                 ",\"update\":\"" + ota::lastCheck() + "\"" +
-                ",\"safe_mode\":" + (ota::safeMode() ? "true" : "false") +
                 ",\"tg_token_set\":" + (telegramToken.length() ? "true" : "false") +
                 ",\"tg_chats\":\"" + telegramChats + "\"" +
                 ",\"ap_pass_set\":" + (setupApPassword.length() ? "true" : "false") +
@@ -563,7 +559,7 @@ void handleSettings() {
 }
 
 void handleAc() {
-  if (!authorized() || refusedInSafeMode()) return;
+  if (!authorized()) return;
   String error = applyManual(server.arg("state"), "web page");
   if (error.length()) {
     server.send(409, "text/plain", error);
@@ -573,7 +569,7 @@ void handleAc() {
 }
 
 void handleIr() {
-  if (!authorized() || refusedInSafeMode()) return;
+  if (!authorized()) return;
   String action = server.arg("action");
   if (action == "learn") {
     startLearning();
@@ -626,9 +622,6 @@ const char kTelegramHelp[] =
     "/version – firmware and update status\n"
     "/update – install the latest release now\n"
     "/rollback – return to the previous firmware";
-
-const char kSafeModeReply[] =
-    "Safe mode: only /status, /version, /update and /rollback work.";
 
 constexpr float kButtonStepC = 0.5;
 
@@ -704,7 +697,6 @@ void telegramNotify(const String& text) {
 
 String telegramCommand(const String& cmd, const String& args, const String& who) {
   if (cmd == "/version") return ota::statusText();
-  if (ota::safeMode()) return kSafeModeReply;
   if (cmd == "/learn") {
     startLearning();
     return "";  // startLearning already posted the instructions
@@ -769,8 +761,7 @@ void pollTelegram() {
     }
     if (msg.type == "callback_query") {  // a panel button: update that message in place
       Serial.printf("telegram %s: button %s\n", msg.chat_id.c_str(), msg.text.c_str());
-      bot.answerCallbackQuery(msg.query_id, ota::safeMode() ? String(kSafeModeReply)
-                                                            : telegramButton(msg.text, msg.from_name));
+      bot.answerCallbackQuery(msg.query_id, telegramButton(msg.text, msg.from_name));
       bot.sendMessageWithInlineKeyboard(msg.chat_id, statusText(), "", panelKeyboard(),
                                         msg.message_id);
       continue;
@@ -791,11 +782,7 @@ void pollTelegram() {
       deferredChat = msg.chat_id;
       bot.sendMessage(msg.chat_id, cmd == "/update" ? "Checking for updates..." : "Rolling back...", "");
     } else if (cmd == "/status" || cmd == "/start") {
-      if (ota::safeMode()) {
-        bot.sendMessage(msg.chat_id, statusText(), "");
-      } else {
-        bot.sendMessageWithInlineKeyboard(msg.chat_id, statusText(), "", panelKeyboard());
-      }
+      bot.sendMessageWithInlineKeyboard(msg.chat_id, statusText(), "", panelKeyboard());
     } else {
       String reply = telegramCommand(cmd, args, msg.from_name);
       if (reply.length()) bot.sendMessage(msg.chat_id, reply, "");
@@ -929,7 +916,7 @@ void serviceWifi() {
   if (lastAnnounceAt == 0 || now - lastAnnounceAt >= kAnnounceMs) {
     String ip = WiFi.localIP().toString();
     Serial.printf("web: http://%s/ or http://%s.local/\n", ip.c_str(), kHostname);
-    if (!ota::safeMode()) Serial2.printf("ip %s\n", ip.c_str());  // shown on the Flipper screen
+    Serial2.printf("ip %s\n", ip.c_str());  // shown on the Flipper screen
     lastAnnounceAt = now;
   }
 }
@@ -954,20 +941,17 @@ void setup() {
   bot.updateToken(telegramToken);
   configTzTime(timeZone.c_str(), "pool.ntp.org", "time.google.com");  // syncs once Wi-Fi is up
 
-  if (!ota::safeMode()) {
-    Serial2.begin(kFlipperBaud, SERIAL_8N1, kFlipperRxPin, kFlipperTxPin);
-    dht.begin();
-    irsend.begin();
-    // The LED module has no transistor, so the GPIO itself powers the LED: use the
-    // strongest drive (~40 mA instead of the default ~20 mA) for more range.
-    gpio_set_drive_capability(static_cast<gpio_num_t>(kIrTxPin), GPIO_DRIVE_CAP_3);
-    irrecv.enableIRIn();
-    transmitter = prefs.getBool("tx_ir", false) ? Transmitter::IrLed : Transmitter::Flipper;
-    loadSignal(Ac::On);
-    loadSignal(Ac::Off);
-  }
-  Serial.printf("cooler v%s: on at %.1f C, off at %.1f C%s\n", ota::version().c_str(), onAtC,
-                offAtC, ota::safeMode() ? ", SAFE MODE" : "");
+  Serial2.begin(kFlipperBaud, SERIAL_8N1, kFlipperRxPin, kFlipperTxPin);
+  dht.begin();
+  irsend.begin();
+  // The LED module has no transistor, so the GPIO itself powers the LED: use the
+  // strongest drive (~40 mA instead of the default ~20 mA) for more range.
+  gpio_set_drive_capability(static_cast<gpio_num_t>(kIrTxPin), GPIO_DRIVE_CAP_3);
+  irrecv.enableIRIn();
+  transmitter = prefs.getBool("tx_ir", false) ? Transmitter::IrLed : Transmitter::Flipper;
+  loadSignal(Ac::On);
+  loadSignal(Ac::Off);
+  Serial.printf("cooler v%s: on at %.1f C, off at %.1f C\n", ota::version().c_str(), onAtC, offAtC);
 
   WiFi.setHostname(kHostname);
   wifiManager.setConfigPortalBlocking(false);  // the thermostat must keep running without Wi-Fi
@@ -978,11 +962,18 @@ void setup() {
   }
 }
 
+void runThermostat();
+
+// The thermostat runs first and on every pass; networking comes after it, so
+// nothing on the network side can hold up switching the AC.
 void loop() {
+  runThermostat();
   serviceWifi();
   pollTelegram();
   ota::loop(WiFi.status() == WL_CONNECTED, !telegramToken.length() || telegramReachable);
-  if (ota::safeMode()) return;
+}
+
+void runThermostat() {
   readFlipper();
   readUsb();
   readIr();
