@@ -31,9 +31,7 @@
 
 #include "ota.h"
 
-// The loop task runs TLS sessions (Telegram, update downloads) on top of the web
-// server and IR code; the default 8 KB stack is too tight for that.
-SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+constexpr uint32_t kNetworkTaskStack = 20 * 1024;  // TLS for Telegram, web server, Wi-Fi portal
 
 constexpr uint8_t kDhtPin = 4;          // DHT11 DAT
 constexpr uint8_t kFlipperRxPin = 16;   // RX2 <- Flipper pin 13 (TX)
@@ -88,6 +86,19 @@ std::vector<uint16_t> irSignal[2];  // [0] = on, [1] = off; raw mark/space timin
 Ac learning = Ac::Unknown;           // which signal the next capture is stored as
 String lastChange = "none yet";      // last on/off command: what, when, by whom
 void telegramNotify(const String& text);
+
+// Two tasks share the thermostat state: loop() runs the thermostat and nothing
+// else, networkTask() runs Wi-Fi, the web page, Telegram and updates, so a slow
+// network can never hold up switching the AC. State both touch is guarded by
+// stateMutex, and the network task never does network I/O while holding it.
+SemaphoreHandle_t stateMutex;
+struct StateLock {
+  StateLock() { xSemaphoreTakeRecursive(stateMutex, portMAX_DELAY); }
+  ~StateLock() { xSemaphoreGiveRecursive(stateMutex); }
+};
+std::vector<String> outbox;  // Telegram messages raised by the thermostat, sent by the network task
+constexpr size_t kOutboxMax = 20;
+volatile uint32_t lastThermostatPassAt = 0;  // health check: how long since loop() last ran
 uint32_t learnSince = 0;
 String lastIrSeen = "nothing yet";   // summary of the last captured IR frame
 
@@ -507,6 +518,7 @@ bool authorized() {
 
 void handleStatus() {
   if (!authorized()) return;
+  StateLock lock;
   int minutes = localMinutes();
   String json = "{\"temp\":" + jsonNumber(roomTemp) +
                 ",\"humidity\":" + jsonNumber(roomHumidity) +
@@ -531,6 +543,7 @@ void handleStatus() {
                 ",\"version\":\"" + ota::version() + "\"" +
                 ",\"update\":\"" + ota::lastCheck() + "\"" +
                 ",\"heap\":" + String(ESP.getFreeHeap()) +
+                ",\"thermostat_ms\":" + String(millis() - lastThermostatPassAt) +
                 ",\"max_block\":" + String(ESP.getMaxAllocHeap()) +
                 ",\"tg_token_set\":" + (telegramToken.length() ? "true" : "false") +
                 ",\"tg_chats\":\"" + telegramChats + "\"" +
@@ -542,6 +555,7 @@ void handleStatus() {
 
 void handleSettings() {
   if (!authorized()) return;
+  StateLock lock;
   float on = server.arg("on").toFloat();
   float off = server.arg("off").toFloat();
   String error = checkThresholds(on, off);
@@ -562,6 +576,7 @@ void handleSettings() {
 
 void handleAc() {
   if (!authorized()) return;
+  StateLock lock;
   String error = applyManual(server.arg("state"), "web page");
   if (error.length()) {
     server.send(409, "text/plain", error);
@@ -572,6 +587,7 @@ void handleAc() {
 
 void handleIr() {
   if (!authorized()) return;
+  StateLock lock;
   String action = server.arg("action");
   if (action == "learn") {
     startLearning();
@@ -688,8 +704,8 @@ bool telegramAllowed(const String& chatId) {
 }
 
 // Sends `text` to every allowed chat, with an inline keyboard when given.
-// Messages raised while an update downloads are dropped: a second TLS session
-// next to the download doesn't fit in memory.
+// Network task only. Messages raised while an update downloads are dropped: a
+// second TLS session next to the download doesn't fit in memory.
 void telegramSend(const String& text, const String& keyboard) {
   if (!telegramToken.length() || WiFi.status() != WL_CONNECTED || ota::busy()) {
     Serial.printf("telegram (not sent): %s\n", text.c_str());
@@ -708,7 +724,24 @@ void telegramSend(const String& text, const String& keyboard) {
   }
 }
 
-void telegramNotify(const String& text) { telegramSend(text, ""); }
+// Thermostat side: queue the message for the network task.
+void telegramNotify(const String& text) {
+  StateLock lock;
+  if (outbox.size() < kOutboxMax) outbox.push_back(text);
+}
+
+void flushOutbox() {
+  if (!telegramToken.length() || !telegramReachable || ota::busy()) return;
+  std::vector<String> pending;
+  {
+    StateLock lock;
+    pending.swap(outbox);
+  }
+  for (const String& text : pending) telegramSend(text, "");
+}
+
+// Network task: the update module's messages go out directly.
+void telegramPost(const String& text) { telegramSend(text, ""); }
 
 // A new release: one tap installs it.
 void telegramOfferUpdate(const String& text) {
@@ -795,9 +828,15 @@ void pollTelegram() {
     }
     if (msg.type == "callback_query") {  // a panel button: update that message in place
       Serial.printf("telegram %s: button %s\n", msg.chat_id.c_str(), msg.text.c_str());
-      bot.answerCallbackQuery(msg.query_id, telegramButton(msg.text, msg.from_name));
-      bot.sendMessageWithInlineKeyboard(msg.chat_id, statusText(), "", panelKeyboard(),
-                                        msg.message_id);
+      String toast, text, keyboard;
+      {
+        StateLock lock;
+        toast = telegramButton(msg.text, msg.from_name);
+        text = statusText();
+        keyboard = panelKeyboard();
+      }
+      bot.answerCallbackQuery(msg.query_id, toast);
+      bot.sendMessageWithInlineKeyboard(msg.chat_id, text, "", keyboard, msg.message_id);
       continue;
     }
     String text = msg.text;
@@ -816,9 +855,19 @@ void pollTelegram() {
       deferredChat = msg.chat_id;
       bot.sendMessage(msg.chat_id, cmd == "/update" ? "Checking for updates..." : "Rolling back...", "");
     } else if (cmd == "/status" || cmd == "/start") {
-      bot.sendMessageWithInlineKeyboard(msg.chat_id, statusText(), "", panelKeyboard());
+      String text, keyboard;
+      {
+        StateLock lock;
+        text = statusText();
+        keyboard = panelKeyboard();
+      }
+      bot.sendMessageWithInlineKeyboard(msg.chat_id, text, "", keyboard);
     } else {
-      String reply = telegramCommand(cmd, args, msg.from_name);
+      String reply;
+      {
+        StateLock lock;
+        reply = telegramCommand(cmd, args, msg.from_name);
+      }
       if (reply.length()) bot.sendMessage(msg.chat_id, reply, "");
     }
   }
@@ -866,6 +915,7 @@ void handleUpdateDone() {
 // the stored value and "-" clears it; secrets are never sent back to the browser.
 void handleSetup() {
   if (!authorized()) return;
+  StateLock lock;
   String token = server.arg("tg_token");
   String chats = server.arg("tg_chats");
   String apPass = server.arg("ap_pass");
@@ -955,9 +1005,12 @@ void serviceWifi() {
   }
 }
 
+void networkTask(void*);
+
 void setup() {
   Serial.begin(115200);
-  ota::begin(telegramNotify, telegramOfferUpdate);
+  stateMutex = xSemaphoreCreateRecursiveMutex();
+  ota::begin(telegramPost, telegramOfferUpdate);
 
   prefs.begin("cooler");
   onAtC = prefs.getFloat("on", kDefaultOnAtC);
@@ -994,17 +1047,29 @@ void setup() {
   if (!wifiManager.autoConnect(kSetupAp, setupApPassword.length() ? setupApPassword.c_str() : nullptr)) {
     Serial.printf("wifi: join the '%s' network to set up Wi-Fi\n", kSetupAp);
   }
+  xTaskCreatePinnedToCore(networkTask, "network", kNetworkTaskStack, nullptr, 1, nullptr, 0);
 }
 
 void runThermostat();
 
-// The thermostat runs first and on every pass; networking comes after it, so
-// nothing on the network side can hold up switching the AC.
+// The thermostat: the only thing loop() does.
 void loop() {
-  runThermostat();
-  serviceWifi();
-  pollTelegram();
-  ota::loop(WiFi.status() == WL_CONNECTED, !telegramToken.length() || telegramReachable);
+  {
+    StateLock lock;
+    runThermostat();
+  }
+  lastThermostatPassAt = millis();
+  delay(5);
+}
+
+void networkTask(void*) {
+  for (;;) {
+    serviceWifi();
+    pollTelegram();
+    flushOutbox();
+    ota::loop(WiFi.status() == WL_CONNECTED, !telegramToken.length() || telegramReachable);
+    delay(5);
+  }
 }
 
 void runThermostat() {
