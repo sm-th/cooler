@@ -320,6 +320,8 @@ String rollback() {
 
 bool safeMode() { return safe; }
 
+String lastCheck() { return lastResult; }
+
 String version() { return FW_VERSION; }
 
 String statusText() {

@@ -532,6 +532,7 @@ void handleStatus() {
                 ",\"window\":\"" + name(scheduleWindow(minutes)) + "\"" +
                 ",\"mode\":\"" + modeText(minutes) + "\"" +
                 ",\"version\":\"" + ota::version() + "\"" +
+                ",\"update\":\"" + ota::lastCheck() + "\"" +
                 ",\"safe_mode\":" + (ota::safeMode() ? "true" : "false") +
                 ",\"tg_token_set\":" + (telegramToken.length() ? "true" : "false") +
                 ",\"tg_chats\":\"" + telegramChats + "\"" +

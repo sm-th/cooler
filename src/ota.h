@@ -33,5 +33,6 @@ String rollback();
 bool safeMode();
 String version();
 String statusText();
+String lastCheck();  // result of the latest manifest check, one line
 
 }  // namespace ota
