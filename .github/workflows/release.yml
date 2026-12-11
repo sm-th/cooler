@@ -1,21 +1,38 @@
 name: release
 
-# Push a tag like v1.2.3: builds the firmware, signs it, and publishes
-# firmware.bin + manifest.json as a GitHub release. Devices poll
+# Conventional Commits drive the versions: release-please keeps a release PR up to
+# date on master (feat: -> minor, fix: -> patch, feat!: -> major). Merging it tags
+# vX.Y.Z and creates the GitHub release; the firmware job then builds that tag,
+# signs it and attaches firmware.bin + manifest.json. Devices poll
 # releases/latest/download/manifest.json and install newer signed versions.
 on:
   push:
-    tags: ["v*"]
+    branches: [master]
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
-  release:
+  release-please:
     runs-on: ubuntu-latest
+    outputs:
+      created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@v4
+
+  firmware:
+    needs: release-please
+    if: needs.release-please.outputs.created == 'true'
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.release-please.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.release-please.outputs.tag }}
           fetch-depth: 0  # git describe needs the tags for FW_VERSION
 
       - uses: actions/setup-python@v5
@@ -36,10 +53,10 @@ jobs:
           OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
         run: |
           cp .pio/build/esp32dev/firmware.bin firmware.bin
-          scripts/sign-release.sh firmware.bin "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" > manifest.json
+          scripts/sign-release.sh firmware.bin "$TAG" "$GITHUB_REPOSITORY" > manifest.json
           cat manifest.json
 
-      - name: Publish the release
+      - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" firmware.bin manifest.json --generate-notes
+        run: gh release upload "$TAG" firmware.bin manifest.json

@@ -93,10 +93,13 @@ COOLER_HOST=192.168.1.50 pio run -e lan -t upload   # later, over the local netw
 
 ## Remote updates
 
-Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: it builds the firmware,
-signs it with the release key, and publishes `firmware.bin` and `manifest.json`.
-Devices check `releases/latest/download/manifest.json` at boot and every 15 minutes,
-and immediately on `/update`.
+Releases follow [Conventional Commits](https://www.conventionalcommits.org/):
+`feat:` bumps the minor version, `fix:` the patch, `feat!:` or `BREAKING CHANGE:` the
+major. On every push to `master`, release-please keeps a release PR with the next
+version and changelog; merging it tags `vX.Y.Z`, and `.github/workflows/release.yml`
+builds that tag, signs it with the release key and attaches `firmware.bin` and
+`manifest.json` to the release. Devices check `releases/latest/download/manifest.json`
+at boot and every 15 minutes, and immediately on `/update`.
 
 - The image is streamed into the idle app slot and only made bootable once its
   SHA-256 matches the manifest and the ECDSA P-256 signature verifies against the
