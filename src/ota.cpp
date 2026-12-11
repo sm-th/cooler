@@ -44,6 +44,7 @@ RTC_NOINIT_ATTR uint32_t rtcBoots;       // boots in a row that died within kSta
 RTC_NOINIT_ATTR uint32_t rtcInstalling;  // kRtcMagic while an image is being downloaded
 
 Notify notify;
+Notify offerUpdate;
 Preferences prefs;  // "pending": version just installed; "why": its self-test failure; "bad": rolled-back version
 bool pendingVerify = false;  // this image hasn't passed its self-test yet
 bool serverReached = false;  // got an HTTPS answer from the update server (any status)
@@ -225,7 +226,8 @@ void installTask(void*) {
 
 }  // namespace
 
-void begin(Notify n) {
+void begin(Notify n, Notify offer) {
+  offerUpdate = offer;
   notify = n;
   prefs.begin("ota");
   if (rtcMagic != kRtcMagic) {
@@ -329,7 +331,9 @@ String checkNow(bool install) {
     bool rolledBack = m.version == prefs.getString("bad");
     if (!rolledBack && m.version != announcedVersion) {
       announcedVersion = m.version;
-      sendNow("v" + m.version + " is available (running v" FW_VERSION "). Send /update to install it.");
+      String text = "v" + m.version + " is available (running v" FW_VERSION ").";
+      Serial.printf("ota: %s\n", text.c_str());
+      if (offerUpdate) offerUpdate(text);
     }
     return lastResult = "v" + m.version + (rolledBack ? " was rolled back before" : " is available") +
                         "; /update installs it";

@@ -687,9 +687,10 @@ bool telegramAllowed(const String& chatId) {
   return ("," + telegramChats + ",").indexOf("," + chatId + ",") >= 0;
 }
 
+// Sends `text` to every allowed chat, with an inline keyboard when given.
 // Messages raised while an update downloads are dropped: a second TLS session
 // next to the download doesn't fit in memory.
-void telegramNotify(const String& text) {
+void telegramSend(const String& text, const String& keyboard) {
   if (!telegramToken.length() || WiFi.status() != WL_CONNECTED || ota::busy()) {
     Serial.printf("telegram (not sent): %s\n", text.c_str());
     return;
@@ -697,9 +698,21 @@ void telegramNotify(const String& text) {
   for (int start = 0; start < (int)telegramChats.length();) {
     int comma = telegramChats.indexOf(',', start);
     if (comma < 0) comma = telegramChats.length();
-    bot.sendMessage(telegramChats.substring(start, comma), text, "");
+    String chat = telegramChats.substring(start, comma);
+    if (keyboard.length()) {
+      bot.sendMessageWithInlineKeyboard(chat, text, "", keyboard);
+    } else {
+      bot.sendMessage(chat, text, "");
+    }
     start = comma + 1;
   }
+}
+
+void telegramNotify(const String& text) { telegramSend(text, ""); }
+
+// A new release: one tap installs it.
+void telegramOfferUpdate(const String& text) {
+  telegramSend(text, "[[" + button("Install update", "update") + "]]");
 }
 
 String telegramCommand(const String& cmd, const String& args, const String& who) {
@@ -770,6 +783,14 @@ void pollTelegram() {
     const telegramMessage& msg = bot.messages[i];
     if (!telegramAllowed(msg.chat_id)) {
       bot.sendMessage(msg.chat_id, "This chat can't control the AC. Chat id: " + msg.chat_id, "");
+      continue;
+    }
+    if (msg.type == "callback_query" && msg.text == "update") {  // "Install update" under an announcement
+      Serial.printf("telegram %s: button update\n", msg.chat_id.c_str());
+      bot.answerCallbackQuery(msg.query_id, "Installing...");
+      deferredCommand = "/update";
+      deferredChat = msg.chat_id;
+      bot.sendMessage(msg.chat_id, "Checking for updates...", "");
       continue;
     }
     if (msg.type == "callback_query") {  // a panel button: update that message in place
@@ -936,7 +957,7 @@ void serviceWifi() {
 
 void setup() {
   Serial.begin(115200);
-  ota::begin(telegramNotify);
+  ota::begin(telegramNotify, telegramOfferUpdate);
 
   prefs.begin("cooler");
   onAtC = prefs.getFloat("on", kDefaultOnAtC);

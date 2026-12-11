@@ -17,9 +17,10 @@ namespace ota {
 using Notify = std::function<void(const String&)>;
 
 // Call first thing in setup(). `notify` posts to Telegram; messages raised
-// before Wi-Fi is up are held until loop() sees a connection. Only ever called
-// from the loop task.
-void begin(Notify notify);
+// before Wi-Fi is up are held until loop() sees a connection. `offerUpdate`
+// posts the announcement of a new version, with a button that installs it.
+// Both are only ever called from the loop task.
+void begin(Notify notify, Notify offerUpdate);
 
 // Call every loop(): self-test, periodic checks, finishing a background install.
 void loop(bool wifiUp, bool telegramUp);
