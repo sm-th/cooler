@@ -6,25 +6,30 @@
 //    an IR receiver module (no acknowledgement: IR is one-way).
 //
 // Wi-Fi: joins the last saved network. When it can't (a new place, or the router
-// is down at boot) it opens the open access point "cooler-setup": join it from a
-// phone and pick the network; the saved one keeps being retried meanwhile. Once
-// online the IP is posted to Telegram; http://<ip>/ shows the status and lets you
-// change the thresholds, the automation switch and the night schedule, all kept
-// across reboots. Local time comes from NTP.
+// is down at boot) it opens the access point "cooler-setup": join it from a phone
+// and pick the network; the saved one keeps being retried meanwhile. Once online
+// the IP is posted to Telegram; http://<ip>/ shows the status and lets you change
+// the thresholds, the automation switch, the night schedule and the device setup
+// (Telegram bot, passwords, time zone), all stored on the device.
+//
+// Firmware updates come over the internet from signed releases (see ota.h).
 #include <Arduino.h>
+#include <DHT.h>
+#include <ESPmDNS.h>
 #include <IRrecv.h>
 #include <IRremoteESP8266.h>
 #include <IRsend.h>
 #include <IRutils.h>
-#include <UniversalTelegramBot.h>
-#include <WiFiClientSecure.h>
-#include <Update.h>
-#include <DHT.h>
-#include <ESPmDNS.h>
 #include <Preferences.h>
+#include <UniversalTelegramBot.h>
+#include <Update.h>
 #include <WebServer.h>
+#include <WiFiClientSecure.h>
 #include <WiFiManager.h>
+
 #include <algorithm>
+
+#include "ota.h"
 
 constexpr uint8_t kDhtPin = 4;          // DHT11 DAT
 constexpr uint8_t kFlipperRxPin = 16;   // RX2 <- Flipper pin 13 (TX)
@@ -52,7 +57,8 @@ constexpr size_t kWindow = 5;                  // median filter against DHT11 gl
 constexpr uint32_t kManualMs = 30 * 60 * 1000; // a web on/off overrides the thermostat this long
 constexpr const char* kHostname = "cooler";
 constexpr const char* kSetupAp = "cooler-setup";
-constexpr const char* kTimezone = "UTC0";  // POSIX TZ (no DST)
+constexpr const char* kDefaultTimezone = "UTC0";  // POSIX TZ; changeable on the web page
+constexpr const char* kWebUser = "admin";           // user name for the optional web password
 
 enum class Ac { Unknown, On, Off };
 enum class Transmitter { Flipper, IrLed };
@@ -65,6 +71,12 @@ bool serverStarted = false;
 uint32_t lastAnnounceAt = 0;
 uint32_t lastWifiRetryAt = 0;
 bool announcedOnline = false;  // "Online: http://<ip>/" goes to Telegram once per boot
+String timeZone = kDefaultTimezone;  // POSIX TZ string
+String webPassword;    // empty: the web page is open to the local network
+String setupApPassword;  // empty: "cooler-setup" is an open network
+String telegramToken;      // stored on the device, never sent back by the web page
+String telegramChats;      // only digits, '-' and ','
+bool telegramReachable = false;  // getMe worked with the current token
 IRsend irsend(kIrTxPin);
 IRrecv irrecv(kIrRxPin, kIrCaptureSize, kIrFrameGapMs, true);
 decode_results irResult;
@@ -329,6 +341,16 @@ button{margin-top:16px;font-size:20px;width:100%;padding:10px}#msg{margin-top:12
 <button type="button" onclick="ir('use_flipper')">Use Flipper</button>
 <button type="button" onclick="ir('use_ir')">Use IR LED</button>
 </div>
+<h3>Setup</h3>
+<p class="m">Firmware <b id="ver">—</b>. Secrets are stored on the device and never shown; leave a field blank to keep it, enter "-" to clear it.</p>
+<form id="s">
+<label>Telegram bot token <span class="m" id="tgset"></span></label><input name="tg_token" type="password" autocomplete="off">
+<label>Telegram chat ids allowed to control (comma-separated)</label><input name="tg_chats" id="tgchats">
+<label>Password for the "cooler-setup" Wi-Fi, 8+ characters <span class="m" id="apset"></span></label><input name="ap_pass" type="password" autocomplete="off">
+<label>Password for this page, user "admin" <span class="m" id="webset"></span></label><input name="web_pass" type="password" autocomplete="off">
+<label>Time zone (POSIX TZ, e.g. UTC0)</label><input name="tz" id="tz">
+<button>Save setup</button>
+</form>
 <script>
 const ac={on:"on",off:"off",unknown:"unknown"};
 let loaded=false;
@@ -348,10 +370,14 @@ async function poll(){
     loff.textContent=s.ir_off?s.ir_off+" timings":"not learned";
     seen.textContent=s.ir_seen;
     learning.textContent=s.learning==="unknown"?"":"— press "+s.learning.toUpperCase()+" on the AC remote now";
+    ver.textContent="v"+s.version+(s.safe_mode?" — SAFE MODE":"");
     if(!loaded){
       on.value=s.on;off.value=s.off;automation.checked=s.automation;
-      schedule.checked=s.schedule;start.value=s.start;end.value=s.end;loaded=true;
+      schedule.checked=s.schedule;start.value=s.start;end.value=s.end;
+      tgchats.value=s.tg_chats;tz.value=s.tz;loaded=true;
     }
+    const set=b=>b?"(set)":"(not set)";
+    tgset.textContent=set(s.tg_token_set);apset.textContent=set(s.ap_pass_set);webset.textContent=set(s.web_pass_set);
   }catch(e){}
 }
 async function send(url,body,ok){
@@ -362,6 +388,7 @@ async function send(url,body,ok){
 function cmd(s){send("/ac",{state:s},s==="auto"?"Back to auto":"Sending "+s);}
 function ir(a){send("/ir",{action:a},"OK: "+a.replace("_"," "));}
 f.onsubmit=e=>{e.preventDefault();send("/settings",new FormData(f),"Saved");};
+document.getElementById("s").onsubmit=e=>{e.preventDefault();send("/setup",new FormData(e.target),"Setup saved");e.target.reset();loaded=false;};
 poll();setInterval(poll,3000);
 </script></body></html>)html";
 
@@ -395,6 +422,7 @@ String statusText() {
   s += "\nTime: " + (minutes < 0 ? String("not synced") : hhmm(minutes));
   if (restS) s += "\nCompressor rest: " + String(restS) + " s";
   s += "\nLast change: " + lastChange;
+  s += "\nFirmware v" + ota::version() + (ota::safeMode() ? " – SAFE MODE" : "");
   return s;
 }
 
@@ -465,7 +493,23 @@ String applyManual(const String& state, const String& source) {
   return "";
 }
 
+// With a web password set, every page and endpoint needs it (user "admin"):
+// hotel and office networks are shared with strangers.
+bool authorized() {
+  if (!webPassword.length() || server.authenticate(kWebUser, webPassword.c_str())) return true;
+  server.requestAuthentication();
+  return false;
+}
+
+// Safe mode runs no sensor, IR or automation: refuse requests that need them.
+bool refusedInSafeMode() {
+  if (!ota::safeMode()) return false;
+  server.send(503, "text/plain", "Safe mode: only status, setup and updates work");
+  return true;
+}
+
 void handleStatus() {
+  if (!authorized()) return;
   int minutes = localMinutes();
   String json = "{\"temp\":" + jsonNumber(roomTemp) +
                 ",\"humidity\":" + jsonNumber(roomHumidity) +
@@ -486,11 +530,19 @@ void handleStatus() {
                 ",\"end\":\"" + hhmm(endMin) + "\"" +
                 ",\"time\":" + (minutes < 0 ? String("null") : "\"" + hhmm(minutes) + "\"") +
                 ",\"window\":\"" + name(scheduleWindow(minutes)) + "\"" +
-                ",\"mode\":\"" + modeText(minutes) + "\"}";
+                ",\"mode\":\"" + modeText(minutes) + "\"" +
+                ",\"version\":\"" + ota::version() + "\"" +
+                ",\"safe_mode\":" + (ota::safeMode() ? "true" : "false") +
+                ",\"tg_token_set\":" + (telegramToken.length() ? "true" : "false") +
+                ",\"tg_chats\":\"" + telegramChats + "\"" +
+                ",\"ap_pass_set\":" + (setupApPassword.length() ? "true" : "false") +
+                ",\"web_pass_set\":" + (webPassword.length() ? "true" : "false") +
+                ",\"tz\":\"" + timeZone + "\"}";
   server.send(200, "application/json", json);
 }
 
 void handleSettings() {
+  if (!authorized()) return;
   float on = server.arg("on").toFloat();
   float off = server.arg("off").toFloat();
   String error = checkThresholds(on, off);
@@ -510,6 +562,7 @@ void handleSettings() {
 }
 
 void handleAc() {
+  if (!authorized() || refusedInSafeMode()) return;
   String error = applyManual(server.arg("state"), "web page");
   if (error.length()) {
     server.send(409, "text/plain", error);
@@ -519,6 +572,7 @@ void handleAc() {
 }
 
 void handleIr() {
+  if (!authorized() || refusedInSafeMode()) return;
   String action = server.arg("action");
   if (action == "learn") {
     startLearning();
@@ -550,18 +604,16 @@ void handleIr() {
 }
 
 // ---- Telegram bot ----
-// TELEGRAM_TOKEN and TELEGRAM_CHAT_IDS (comma-separated; group ids are negative)
-// come from secrets.ini. Without a token the bot is compiled out. Other chats only
-// get their chat id back, so it can be added to TELEGRAM_CHAT_IDS.
-#ifndef TELEGRAM_CHAT_IDS
-#define TELEGRAM_CHAT_IDS ""
-#endif
+// The bot token and the chats allowed to use it (comma-separated ids; group ids
+// are negative) are stored on the device and entered on the web page. Without a
+// token the bot is off. Other chats only get their chat id back, so it can be
+// added to the allowed list.
 constexpr uint32_t kTelegramPollMs = 3000;
-#ifdef TELEGRAM_TOKEN
 WiFiClientSecure telegramClient;
-UniversalTelegramBot bot(TELEGRAM_TOKEN, telegramClient);
+UniversalTelegramBot bot("", telegramClient);
 uint32_t lastTelegramPollAt = 0;
-#endif
+String deferredCommand;  // /update or /rollback, run after Telegram confirms receipt
+String deferredChat;
 
 const char kTelegramHelp[] =
     "/status – control panel with buttons\n"
@@ -569,7 +621,13 @@ const char kTelegramHelp[] =
     "/learn – learn a new remote (press ON, then OFF)\n"
     "/set 27.5 26.3 – turn on at / turn off at, °C\n"
     "/schedule 00:00 12:00 – hours when auto-on is allowed; /schedule off\n"
-    "/automation on | off";
+    "/automation on | off\n"
+    "/version – firmware and update status\n"
+    "/update – install the latest release now\n"
+    "/rollback – return to the previous firmware";
+
+const char kSafeModeReply[] =
+    "Safe mode: only /status, /version, /update and /rollback work.";
 
 constexpr float kButtonStepC = 0.5;
 
@@ -630,23 +688,22 @@ String telegramButton(const String& data, const String& who) {
 }
 
 bool telegramAllowed(const String& chatId) {
-  return String("," TELEGRAM_CHAT_IDS ",").indexOf("," + chatId + ",") >= 0;
+  return ("," + telegramChats + ",").indexOf("," + chatId + ",") >= 0;
 }
 
 void telegramNotify(const String& text) {
-#ifdef TELEGRAM_TOKEN
-  if (WiFi.status() != WL_CONNECTED) return;
-  String ids = TELEGRAM_CHAT_IDS;
-  for (int start = 0; start < (int)ids.length();) {
-    int comma = ids.indexOf(',', start);
-    if (comma < 0) comma = ids.length();
-    bot.sendMessage(ids.substring(start, comma), text, "");
+  if (!telegramToken.length() || WiFi.status() != WL_CONNECTED) return;
+  for (int start = 0; start < (int)telegramChats.length();) {
+    int comma = telegramChats.indexOf(',', start);
+    if (comma < 0) comma = telegramChats.length();
+    bot.sendMessage(telegramChats.substring(start, comma), text, "");
     start = comma + 1;
   }
-#endif
 }
 
 String telegramCommand(const String& cmd, const String& args, const String& who) {
+  if (cmd == "/version") return ota::statusText();
+  if (ota::safeMode()) return kSafeModeReply;
   if (cmd == "/learn") {
     startLearning();
     return "";  // startLearning already posted the instructions
@@ -688,11 +745,21 @@ String telegramCommand(const String& cmd, const String& args, const String& who)
 }
 
 void pollTelegram() {
-#ifdef TELEGRAM_TOKEN
   uint32_t now = millis();
-  if (WiFi.status() != WL_CONNECTED || now - lastTelegramPollAt < kTelegramPollMs) return;
+  if (!telegramToken.length() || WiFi.status() != WL_CONNECTED ||
+      now - lastTelegramPollAt < kTelegramPollMs) {
+    return;
+  }
   lastTelegramPollAt = now;
+  if (!telegramReachable && !(telegramReachable = bot.getMe())) return;
+  // Asking for updates after the last one also confirms the previous batch, so
+  // a command that reboots the device is not delivered again after the reboot.
   int count = bot.getUpdates(bot.last_message_received + 1);
+  if (deferredCommand.length()) {
+    String reply = deferredCommand == "/update" ? ota::checkNow(true) : ota::rollback();
+    if (reply.length()) bot.sendMessage(deferredChat, reply, "");
+    deferredCommand = "";
+  }
   for (int i = 0; i < count; ++i) {
     const telegramMessage& msg = bot.messages[i];
     if (!telegramAllowed(msg.chat_id)) {
@@ -701,7 +768,8 @@ void pollTelegram() {
     }
     if (msg.type == "callback_query") {  // a panel button: update that message in place
       Serial.printf("telegram %s: button %s\n", msg.chat_id.c_str(), msg.text.c_str());
-      bot.answerCallbackQuery(msg.query_id, telegramButton(msg.text, msg.from_name));
+      bot.answerCallbackQuery(msg.query_id, ota::safeMode() ? String(kSafeModeReply)
+                                                            : telegramButton(msg.text, msg.from_name));
       bot.sendMessageWithInlineKeyboard(msg.chat_id, statusText(), "", panelKeyboard(),
                                         msg.message_id);
       continue;
@@ -717,24 +785,38 @@ void pollTelegram() {
     if (at >= 0) cmd = cmd.substring(0, at);
     cmd.toLowerCase();
     Serial.printf("telegram %s: %s %s\n", msg.chat_id.c_str(), cmd.c_str(), args.c_str());
-    if (cmd == "/status" || cmd == "/start") {
-      bot.sendMessageWithInlineKeyboard(msg.chat_id, statusText(), "", panelKeyboard());
+    if (cmd == "/update" || cmd == "/rollback") {
+      deferredCommand = cmd;
+      deferredChat = msg.chat_id;
+      bot.sendMessage(msg.chat_id, cmd == "/update" ? "Checking for updates..." : "Rolling back...", "");
+    } else if (cmd == "/status" || cmd == "/start") {
+      if (ota::safeMode()) {
+        bot.sendMessage(msg.chat_id, statusText(), "");
+      } else {
+        bot.sendMessageWithInlineKeyboard(msg.chat_id, statusText(), "", panelKeyboard());
+      }
     } else {
       String reply = telegramCommand(cmd, args, msg.from_name);
       if (reply.length()) bot.sendMessage(msg.chat_id, reply, "");
     }
   }
-#endif
 }
 
-// Firmware update over HTTP (pio run -e ota -t upload). Plain HTTP from the
-// uploader to the ESP32, so it works across subnets and through the Mac's
-// firewall, unlike espota which needs the ESP32 to connect back.
+// Firmware upload over the local network (pio run -e ota -t upload). Plain HTTP
+// from the uploader, so it works across subnets and through the Mac's firewall.
+// Needs the web password when one is set; the image still has to pass the
+// self-test like any update.
+bool uploadAllowed = false;
+
 void handleUpdateUpload() {
   HTTPUpload& upload = server.upload();
   if (upload.status == UPLOAD_FILE_START) {
+    uploadAllowed = !webPassword.length() || server.authenticate(kWebUser, webPassword.c_str());
+    if (!uploadAllowed) return;
     Serial.printf("update: receiving %s\n", upload.filename.c_str());
     Update.begin(UPDATE_SIZE_UNKNOWN);
+  } else if (!uploadAllowed) {
+    return;
   } else if (upload.status == UPLOAD_FILE_WRITE) {
     Update.write(upload.buf, upload.currentSize);
   } else if (upload.status == UPLOAD_FILE_END) {
@@ -745,6 +827,10 @@ void handleUpdateUpload() {
 }
 
 void handleUpdateDone() {
+  if (!uploadAllowed) {
+    server.requestAuthentication();
+    return;
+  }
   if (Update.hasError()) {
     server.send(500, "text/plain", String("update failed: ") + Update.errorString());
     return;
@@ -752,6 +838,61 @@ void handleUpdateDone() {
   server.send(200, "text/plain", "update ok, rebooting\n");
   delay(200);
   ESP.restart();
+}
+
+// Device setup: Telegram bot, passwords, time zone. A blank secret field keeps
+// the stored value and "-" clears it; secrets are never sent back to the browser.
+void handleSetup() {
+  if (!authorized()) return;
+  String token = server.arg("tg_token");
+  String chats = server.arg("tg_chats");
+  String apPass = server.arg("ap_pass");
+  String webPass = server.arg("web_pass");
+  String tz = server.arg("tz");
+  token.trim();
+  chats.replace(" ", "");
+  tz.trim();
+  if (!tz.length()) tz = kDefaultTimezone;
+  for (char c : chats) {
+    if (!isDigit(c) && c != '-' && c != ',') {
+      server.send(400, "text/plain", "Chat ids: numbers separated by commas");
+      return;
+    }
+  }
+  for (char c : tz) {
+    if (!isAlphaNumeric(c) && !strchr("<>+-:,./", c)) {
+      server.send(400, "text/plain", "Time zone: a POSIX TZ string such as UTC0 or CET-1CEST,M3.5.0,M10.5.0/3");
+      return;
+    }
+  }
+  if (apPass.length() && apPass != "-" && apPass.length() < 8) {
+    server.send(400, "text/plain", "The setup Wi-Fi password needs at least 8 characters");
+    return;
+  }
+  if (token.length()) {
+    telegramToken = token == "-" ? "" : token;
+    prefs.putString("tg_token", telegramToken);
+    bot.updateToken(telegramToken);
+    telegramReachable = false;
+  }
+  telegramChats = chats;
+  prefs.putString("tg_chats", telegramChats);
+  if (apPass.length()) {
+    setupApPassword = apPass == "-" ? "" : apPass;
+    prefs.putString("ap_pass", setupApPassword);
+  }
+  if (webPass.length()) {
+    webPassword = webPass == "-" ? "" : webPass;
+    prefs.putString("web_pass", webPassword);
+  }
+  if (tz != timeZone) {
+    timeZone = tz;
+    prefs.putString("tz", timeZone);
+    setenv("TZ", timeZone.c_str(), 1);
+    tzset();
+  }
+  Serial.println("setup saved");
+  server.send(204);
 }
 
 void serviceWifi() {
@@ -767,11 +908,14 @@ void serviceWifi() {
   }
   if (wifiManager.getConfigPortalActive()) wifiManager.stopConfigPortal();
   if (!serverStarted) {
-    server.on("/", [] { server.send_P(200, "text/html; charset=utf-8", kPage); });
+    server.on("/", [] {
+      if (authorized()) server.send_P(200, "text/html; charset=utf-8", kPage);
+    });
     server.on("/status", handleStatus);
     server.on("/settings", HTTP_POST, handleSettings);
     server.on("/ac", HTTP_POST, handleAc);
     server.on("/ir", HTTP_POST, handleIr);
+    server.on("/setup", HTTP_POST, handleSetup);
     server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
     server.begin();
     MDNS.begin(kHostname);
@@ -786,23 +930,14 @@ void serviceWifi() {
   if (lastAnnounceAt == 0 || now - lastAnnounceAt >= kAnnounceMs) {
     String ip = WiFi.localIP().toString();
     Serial.printf("web: http://%s/ or http://%s.local/\n", ip.c_str(), kHostname);
-    Serial2.printf("ip %s\n", ip.c_str());  // shown on the Flipper screen
+    if (!ota::safeMode()) Serial2.printf("ip %s\n", ip.c_str());  // shown on the Flipper screen
     lastAnnounceAt = now;
   }
 }
 
 void setup() {
   Serial.begin(115200);
-  Serial2.begin(kFlipperBaud, SERIAL_8N1, kFlipperRxPin, kFlipperTxPin);
-  dht.begin();
-  irsend.begin();
-  // The LED module has no transistor, so the GPIO itself powers the LED: use the
-  // strongest drive (~40 mA instead of the default ~20 mA) for more range.
-  gpio_set_drive_capability(static_cast<gpio_num_t>(kIrTxPin), GPIO_DRIVE_CAP_3);
-  irrecv.enableIRIn();
-#ifdef TELEGRAM_TOKEN
-  telegramClient.setCACert(TELEGRAM_CERTIFICATE_ROOT);
-#endif
+  ota::begin(telegramNotify);
 
   prefs.begin("cooler");
   onAtC = prefs.getFloat("on", kDefaultOnAtC);
@@ -811,27 +946,47 @@ void setup() {
   scheduleOn = prefs.getBool("sched", scheduleOn);
   startMin = prefs.getUShort("start", startMin);
   endMin = prefs.getUShort("end", endMin);
-  transmitter = prefs.getBool("tx_ir", false) ? Transmitter::IrLed : Transmitter::Flipper;
-  loadSignal(Ac::On);
-  loadSignal(Ac::Off);
-  Serial.printf("thermostat: on at %.1f C, off at %.1f C\n", onAtC, offAtC);
-  configTzTime(kTimezone, "pool.ntp.org", "time.google.com");  // syncs once Wi-Fi is up
+  timeZone = prefs.getString("tz", kDefaultTimezone);
+  webPassword = prefs.getString("web_pass");
+  setupApPassword = prefs.getString("ap_pass");
+  telegramToken = prefs.getString("tg_token");
+  telegramChats = prefs.getString("tg_chats");
+  telegramClient.setCACert(TELEGRAM_CERTIFICATE_ROOT);
+  bot.updateToken(telegramToken);
+  configTzTime(timeZone.c_str(), "pool.ntp.org", "time.google.com");  // syncs once Wi-Fi is up
+
+  if (!ota::safeMode()) {
+    Serial2.begin(kFlipperBaud, SERIAL_8N1, kFlipperRxPin, kFlipperTxPin);
+    dht.begin();
+    irsend.begin();
+    // The LED module has no transistor, so the GPIO itself powers the LED: use the
+    // strongest drive (~40 mA instead of the default ~20 mA) for more range.
+    gpio_set_drive_capability(static_cast<gpio_num_t>(kIrTxPin), GPIO_DRIVE_CAP_3);
+    irrecv.enableIRIn();
+    transmitter = prefs.getBool("tx_ir", false) ? Transmitter::IrLed : Transmitter::Flipper;
+    loadSignal(Ac::On);
+    loadSignal(Ac::Off);
+  }
+  Serial.printf("cooler v%s: on at %.1f C, off at %.1f C%s\n", ota::version().c_str(), onAtC,
+                offAtC, ota::safeMode() ? ", SAFE MODE" : "");
 
   WiFi.setHostname(kHostname);
   wifiManager.setConfigPortalBlocking(false);  // the thermostat must keep running without Wi-Fi
   wifiManager.setTitle("Air conditioner");
   wifiManager.setConnectTimeout(15);  // don't hold up the thermostat long at boot
-  if (!wifiManager.autoConnect(kSetupAp)) {
+  if (!wifiManager.autoConnect(kSetupAp, setupApPassword.length() ? setupApPassword.c_str() : nullptr)) {
     Serial.printf("wifi: join the '%s' network to set up Wi-Fi\n", kSetupAp);
   }
 }
 
 void loop() {
+  serviceWifi();
+  pollTelegram();
+  ota::loop(WiFi.status() == WL_CONNECTED, !telegramToken.length() || telegramReachable);
+  if (ota::safeMode()) return;
   readFlipper();
   readUsb();
   readIr();
-  serviceWifi();
-  pollTelegram();
   uint32_t now = millis();
 
   if (wanted != Ac::Unknown && wanted != confirmed && now - lastSentAt >= kRetryMs) {

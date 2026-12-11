@@ -1,0 +1,45 @@
+name: release
+
+# Push a tag like v1.2.3: builds the firmware, signs it, and publishes
+# firmware.bin + manifest.json as a GitHub release. Devices poll
+# releases/latest/download/manifest.json and install newer signed versions.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # git describe needs the tags for FW_VERSION
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('platformio.ini') }}
+
+      - run: pip install platformio
+
+      - run: pio run -e esp32dev
+
+      - name: Sign and write the manifest
+        env:
+          OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
+        run: |
+          cp .pio/build/esp32dev/firmware.bin firmware.bin
+          scripts/sign-release.sh firmware.bin "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" > manifest.json
+          cat manifest.json
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" firmware.bin manifest.json --generate-notes
