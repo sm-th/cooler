@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.0](https://github.com/sm-th/cooler/compare/v0.2.0...v0.3.0) (2026-12-11)
+
+
+### Features
+
+* emoji Telegram messages and outdoor weather ([d45380c](https://github.com/sm-th/cooler/commit/d45380c6a70cab0893935c4c64e6b440f0112d29))
+
+
+### Bug Fixes
+
+* replace the Telegram library with a client that reads whole replies ([834c01a](https://github.com/sm-th/cooler/commit/834c01a30c0d4773bcd1857ab7ee51d6cf26ffdd))
+* send IR only from the thermostat task ([91d082b](https://github.com/sm-th/cooler/commit/91d082b229a33c6b06574ac7b761ed25f5daa119))
+
 ## [0.2.0](https://github.com/sm-th/cooler/compare/v0.1.2...v0.2.0) (2026-12-11)
 
 
