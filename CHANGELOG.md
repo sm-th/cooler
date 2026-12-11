@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/sm-th/cooler/compare/v0.1.1...v0.1.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* give firmware downloads room on the network ([1397747](https://github.com/sm-th/cooler/commit/13977473c9993e7ed5b0515650d84bcde6f7516e))
+
 ## [0.1.1](https://github.com/sm-th/cooler/compare/v0.1.0...v0.1.1) (2026-12-11)
 
 
