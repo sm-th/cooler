@@ -92,12 +92,19 @@ uint32_t versionNumber(String v) {
 String get(HTTPClient& http, NetworkClientSecure& client, const String& url) {
   client.useBuiltinCACertBundle();
   http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);  // GitHub redirects to its asset CDN
+  http.setConnectTimeout(15000);  // a TLS handshake can take seconds while the loop is busy
   http.setTimeout(15000);
   if (!http.begin(client, url)) return "bad URL " + url;
   int code = http.GET();
   if (code > 0) serverReached = true;  // internet and TLS work, even if there's no release yet
   if (code == HTTP_CODE_OK) return "";
-  String error = code < 0 ? http.errorToString(code) : "HTTP " + String(code);
+  String error = code > 0 ? "HTTP " + String(code) : http.errorToString(code);
+  char tlsError[96];
+  if (code < 0 && client.lastError(tlsError, sizeof tlsError)) error += String(" (") + tlsError + ")";
+  if (code < 0) {
+    error += ", free heap " + String(ESP.getFreeHeap()) + " B, largest block " +
+             String(ESP.getMaxAllocHeap()) + " B";
+  }
   http.end();
   return error;
 }
@@ -208,6 +215,9 @@ String install(const Manifest& m) {
 }
 
 void installTask(void*) {
+  // Give the caller a moment to answer on Telegram and close that TLS session:
+  // two sessions plus the download don't fit in memory together.
+  delay(5000);
   installError = install(installing);
   installDone = true;
   vTaskDelete(nullptr);
@@ -356,6 +366,8 @@ String rollback() {
 }
 
 String version() { return FW_VERSION; }
+
+bool busy() { return installBusy; }
 
 String lastCheck() { return lastResult; }
 

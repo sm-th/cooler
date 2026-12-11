@@ -530,6 +530,8 @@ void handleStatus() {
                 ",\"mode\":\"" + modeText(minutes) + "\"" +
                 ",\"version\":\"" + ota::version() + "\"" +
                 ",\"update\":\"" + ota::lastCheck() + "\"" +
+                ",\"heap\":" + String(ESP.getFreeHeap()) +
+                ",\"max_block\":" + String(ESP.getMaxAllocHeap()) +
                 ",\"tg_token_set\":" + (telegramToken.length() ? "true" : "false") +
                 ",\"tg_chats\":\"" + telegramChats + "\"" +
                 ",\"ap_pass_set\":" + (setupApPassword.length() ? "true" : "false") +
@@ -685,8 +687,13 @@ bool telegramAllowed(const String& chatId) {
   return ("," + telegramChats + ",").indexOf("," + chatId + ",") >= 0;
 }
 
+// Messages raised while an update downloads are dropped: a second TLS session
+// next to the download doesn't fit in memory.
 void telegramNotify(const String& text) {
-  if (!telegramToken.length() || WiFi.status() != WL_CONNECTED) return;
+  if (!telegramToken.length() || WiFi.status() != WL_CONNECTED || ota::busy()) {
+    Serial.printf("telegram (not sent): %s\n", text.c_str());
+    return;
+  }
   for (int start = 0; start < (int)telegramChats.length();) {
     int comma = telegramChats.indexOf(',', start);
     if (comma < 0) comma = telegramChats.length();
@@ -739,7 +746,7 @@ String telegramCommand(const String& cmd, const String& args, const String& who)
 
 void pollTelegram() {
   uint32_t now = millis();
-  if (!telegramToken.length() || WiFi.status() != WL_CONNECTED ||
+  if (!telegramToken.length() || WiFi.status() != WL_CONNECTED || ota::busy() ||
       now - lastTelegramPollAt < kTelegramPollMs) {
     return;
   }
@@ -750,8 +757,14 @@ void pollTelegram() {
   int count = bot.getUpdates(bot.last_message_received + 1);
   if (deferredCommand.length()) {
     String reply = deferredCommand == "/update" ? ota::checkNow(true) : ota::rollback();
-    if (reply.length()) bot.sendMessage(deferredChat, reply, "");
     deferredCommand = "";
+    if (reply.length()) bot.sendMessage(deferredChat, reply, "");
+    if (ota::busy()) {
+      // Free Telegram's TLS session for the download; polling resumes afterwards
+      // and this batch is delivered again then.
+      telegramClient.stop();
+      return;
+    }
   }
   for (int i = 0; i < count; ++i) {
     const telegramMessage& msg = bot.messages[i];

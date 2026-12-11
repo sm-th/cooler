@@ -33,6 +33,7 @@ String checkNow(bool install);
 String rollback();
 
 String version();
+bool busy();         // an update is downloading in the background
 String lastCheck();  // result of the latest manifest check, one line
 String statusText();
 
