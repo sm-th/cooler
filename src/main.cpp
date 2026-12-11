@@ -85,6 +85,11 @@ IRrecv irrecv(kIrRxPin, kIrCaptureSize, kIrFrameGapMs, true);
 decode_results irResult;
 std::vector<uint16_t> irSignal[2];  // [0] = on, [1] = off; raw mark/space timings in µs
 Ac learning = Ac::Unknown;           // which signal the next capture is stored as
+// IR leaves only from the thermostat task (core 1). The carrier is timed in software,
+// and Wi-Fi interrupts on core 0 stretch it until the AC ignores the frame. The
+// network side (web page, Telegram) asks for a send through these two.
+bool sendRequested = false;          // send `wanted` on the next thermostat pass
+Ac testRequested = Ac::Unknown;      // send this learned signal once, as a test
 String lastChange = "none yet";      // last on/off command: what, when, by whom
 String telegramLast;  // last Telegram update handled, for /status (network task)
 void telegramNotify(const String& text);
@@ -514,7 +519,7 @@ String applyManual(const String& state, const String& source) {
   manual = state == "on" ? Ac::On : Ac::Off;
   manualSince = now;
   wanted = manual;
-  sendWanted();
+  sendRequested = true;
   Serial.printf("manual override: %s\n", name(manual));
   announce(manual, source);
   return "";
@@ -608,11 +613,11 @@ void handleIr() {
     startLearning();
   } else if (action == "test_on" || action == "test_off") {
     Ac s = action == "test_on" ? Ac::On : Ac::Off;
-    if (!sendIr(s)) {
+    if (signalFor(s).empty()) {
       server.send(409, "text/plain", String("'") + name(s) + "' is not learned yet");
       return;
     }
-    Serial.printf("ir test: sent '%s' via LED\n", name(s));
+    testRequested = s;
   } else if (action == "glow") {
     // 5 s of continuous 38 kHz carrier: easy to spot with a phone camera,
     // unlike a ~0.1 s remote frame. Duty-cycled, so safe for an unresistored LED.
@@ -689,8 +694,9 @@ String telegramButton(const String& data, const String& who) {
   }
   if (data == "test_on" || data == "test_off") {
     Ac s = data == "test_on" ? Ac::On : Ac::Off;
-    return sendIr(s) ? String("Sent ") + name(s) + " via the IR LED"
-                     : String(name(s)) + " is not learned yet";
+    if (signalFor(s).empty()) return String(name(s)) + " is not learned yet";
+    testRequested = s;
+    return String("Sending ") + name(s) + " via the IR LED";
   }
   if (data == "on-" || data == "on+" || data == "off-" || data == "off+") {
     float step = data.endsWith("+") ? kButtonStepC : -kButtonStepC;
@@ -1105,6 +1111,15 @@ void runThermostat() {
   readUsb();
   readIr();
   uint32_t now = millis();
+  if (sendRequested) {
+    sendRequested = false;
+    sendWanted();
+  }
+  if (testRequested != Ac::Unknown) {
+    Serial.printf("ir test: sending '%s' via LED\n", name(testRequested));
+    sendIr(testRequested);
+    testRequested = Ac::Unknown;
+  }
 
   if (wanted != Ac::Unknown && wanted != confirmed && now - lastSentAt >= kRetryMs) {
     sendWanted();
