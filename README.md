@@ -24,8 +24,8 @@ with automatic rollback, so a device in another country never needs a cable.
   switch-off around the clock, which also turns off an AC someone started by hand.
 - **Compressor-friendly.** Median-filtered readings, hysteresis, and a rest period
   before switching on again.
-- **Telegram bot.** A control panel with buttons, every on/off reported with who or
-  what did it, works through any NAT.
+- **Telegram bot.** A control panel with buttons, room and outdoor weather at a glance,
+  every on/off reported with who or what did it, works through any NAT.
 - **Web page.** Status, manual control, thresholds, schedule, IR learning and tests,
   device setup; optional password.
 - **Moves house easily.** In a new place it opens a `cooler-setup` Wi-Fi network to

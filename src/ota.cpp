@@ -236,7 +236,7 @@ void begin(Notify n, Notify offer) {
     rtcInstalling = 0;
   }
   if (++rtcBoots == kCrashLoopBoots) {
-    hold("Rebooted " + String(rtcBoots) + " times in a row within minutes. The thermostat keeps "
+    hold("⚠️ Rebooted " + String(rtcBoots) + " times in a row within minutes. The thermostat keeps "
          "running; if this goes on, /rollback returns to the previous firmware.");
   }
 
@@ -251,13 +251,13 @@ void begin(Notify n, Notify offer) {
     prefs.putString("bad", pending);
     prefs.remove("pending");
     prefs.remove("why");
-    hold("Rolled back to v" FW_VERSION ": v" + pending + " " + why + ".");
+    hold("↩️ Rolled back to v" FW_VERSION ": v" + pending + " " + why + ".");
   } else if (pending.length() && !pendingVerify) {
     prefs.remove("pending");  // flashed over USB or confirmed earlier
   }
   if (rtcInstalling == kRtcMagic) {
     rtcInstalling = 0;
-    hold("The device crashed while downloading an update; nothing was installed. "
+    hold("⚠️ The device crashed while downloading an update; nothing was installed. "
          "/update tries again.");
   }
 }
@@ -274,14 +274,14 @@ void loop(bool wifiUp, bool telegramUp) {
       esp_ota_mark_app_valid_cancel_rollback();
       pendingVerify = false;
       prefs.remove("pending");
-      hold("Updated to v" FW_VERSION ": self-test passed.");
+      hold("✅ Updated to v" FW_VERSION ": self-test passed.");
       checkedOnce = false;  // the boot-time check skipped announcing; check again now
     } else if (now >= kSelfTestMs) {
       String why = !wifiUp          ? "had no Wi-Fi"
                    : !serverReached ? "couldn't reach the update server"
                                     : "couldn't reach Telegram";
       prefs.putString("why", "failed its self-test (" + why + ")");
-      if (wifiUp) sendNow("v" FW_VERSION " failed its self-test (" + why + "), rolling back.");
+      if (wifiUp) sendNow("❌ v" FW_VERSION " failed its self-test (" + why + "), rolling back.");
       delay(500);
       esp_ota_mark_app_invalid_rollback_and_reboot();
     }
@@ -293,10 +293,10 @@ void loop(bool wifiUp, bool telegramUp) {
     rtcInstalling = 0;
     if (installError.length()) {
       lastResult = "Update to v" + installing.version + " failed: " + installError;
-      sendNow(lastResult);
+      sendNow("❌ " + lastResult);
     } else {
       prefs.putString("pending", installing.version);
-      sendNow("v" + installing.version + " verified and installed, rebooting into it.");
+      sendNow("📦 v" + installing.version + " verified and installed, rebooting into it.");
       delay(500);
       ESP.restart();
     }
@@ -332,7 +332,7 @@ String checkNow(bool install) {
     bool rolledBack = m.version == prefs.getString("bad");
     if (!rolledBack && m.version != announcedVersion) {
       announcedVersion = m.version;
-      String text = "v" + m.version + " is available (running v" FW_VERSION ").";
+      String text = "🆕 v" + m.version + " is available (running v" FW_VERSION ").";
       Serial.printf("ota: %s\n", text.c_str());
       if (offerUpdate) offerUpdate(text);
     }
@@ -364,7 +364,7 @@ String rollback() {
   }
   if (esp_ota_set_boot_partition(other) != ESP_OK) return "Could not switch to the previous version.";
   prefs.putString("bad", FW_VERSION);
-  sendNow("Rolling back from v" FW_VERSION " to the previous version, rebooting.");
+  sendNow("↩️ Rolling back from v" FW_VERSION " to the previous version, rebooting.");
   delay(500);
   ESP.restart();
   return "";

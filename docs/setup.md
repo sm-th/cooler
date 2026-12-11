@@ -27,8 +27,10 @@ the internet instead, see [updates.md](updates.md).
    Telegram message it posts on boot).
 3. **Setup section.** Set a password for the page (user `admin`), a password for the
    `cooler-setup` network, and your time zone as a POSIX TZ string, e.g. `UTC0`,
-   `CET-1CEST,M3.5.0,M10.5.0/3`, `EST5EDT,M3.2.0,M11.1.0`. Leave a secret field blank to
-   keep it and enter `-` to clear it.
+   `CET-1CEST,M3.5.0,M10.5.0/3`, `EST5EDT,M3.2.0,M11.1.0`. Optionally add a location as
+   `latitude,longitude` to show the outdoor weather from [Open-Meteo](https://open-meteo.com/)
+   next to the room temperature. Leave a secret field blank to keep it and enter `-` to
+   clear it.
 
 ## Telegram bot
 

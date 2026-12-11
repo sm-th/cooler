@@ -30,6 +30,7 @@
 #include <algorithm>
 
 #include "ota.h"
+#include "weather.h"
 
 constexpr uint32_t kNetworkTaskStack = 20 * 1024;  // TLS for Telegram, web server, Wi-Fi portal
 
@@ -76,6 +77,7 @@ bool announcedOnline = false;  // "Online: http://<ip>/" goes to Telegram once p
 String timeZone = kDefaultTimezone;  // POSIX TZ string
 String webPassword;    // empty: the web page is open to the local network
 String setupApPassword;  // empty: "cooler-setup" is an open network
+String weatherLocation;  // "lat,lon" for the outdoor weather, or empty
 String telegramToken;      // stored on the device, never sent back by the web page
 String telegramChats;      // only digits, '-' and ','
 bool telegramReachable = false;  // getMe worked with the current token
@@ -246,7 +248,7 @@ void readIr() {
   uint32_t now = millis();
   if (learning != Ac::Unknown && now - learnSince >= kLearnMs) {
     Serial.printf("ir learn '%s': timed out\n", name(learning));
-    telegramNotify(String("Learning timed out: no ") + (learning == Ac::On ? "ON" : "OFF") +
+    telegramNotify(String("⌛ Learning timed out: no ") + (learning == Ac::On ? "ON" : "OFF") +
                    " signal. Is the receiver connected to D19?");
     learning = Ac::Unknown;
   }
@@ -266,8 +268,8 @@ void readIr() {
   prefs.putBytes(signalKey(learning), sig.data(), sig.size() * sizeof(uint16_t));
   Serial.printf("ir learn '%s': stored %u timings\n", name(learning), length);
   telegramNotify(learning == Ac::On
-                     ? "ON recorded (" + String(length) + " timings). Now press OFF on the remote."
-                     : "OFF recorded (" + String(length) + " timings). Done: the new remote is learned.");
+                     ? "✅ ON recorded (" + String(length) + " timings). 👉 Now press OFF on the remote."
+                     : "✅ OFF recorded (" + String(length) + " timings). 🎉 The new remote is learned.");
   // One learn session takes two presses: first ON, then OFF, each with its own timeout.
   learning = learning == Ac::On ? Ac::Off : Ac::Unknown;
   learnSince = millis();
@@ -326,6 +328,7 @@ button{margin-top:16px;font-size:20px;width:100%;padding:10px}#msg{margin-top:12
 </style></head><body>
 <div class="t" id="temp">—</div>
 <div class="m">humidity <span id="hum">—</span>%</div>
+<div class="m" id="outside"></div>
 <p>AC: <b id="ac">—</b> <span class="m" id="rest"></span></p>
 <p class="m"><span id="mode"></span> · <span id="clock"></span></p>
 <div style="display:flex;gap:8px">
@@ -364,6 +367,7 @@ button{margin-top:16px;font-size:20px;width:100%;padding:10px}#msg{margin-top:12
 <label>Password for the "cooler-setup" Wi-Fi, 8+ characters <span class="m" id="apset"></span></label><input name="ap_pass" type="password" autocomplete="off">
 <label>Password for this page, user "admin" <span class="m" id="webset"></span></label><input name="web_pass" type="password" autocomplete="off">
 <label>Time zone (POSIX TZ, e.g. UTC0 or CET-1CEST,M3.5.0,M10.5.0/3)</label><input name="tz" id="tz">
+<label>Location for outdoor weather, "latitude,longitude" (optional)</label><input name="loc" id="loc" placeholder="51.5072,-0.1276">
 <button>Save setup</button>
 </form>
 <script>
@@ -374,6 +378,7 @@ async function poll(){
     const s=await (await fetch("/status")).json();
     temp.textContent=s.temp==null?"—":s.temp.toFixed(1)+" °C";
     hum.textContent=s.humidity==null?"—":s.humidity.toFixed(0);
+    outside.textContent=s.outside?"outside "+s.outside:"";
     let a=ac[s.confirmed];
     if(s.wanted!==s.confirmed) a+=" → "+ac[s.wanted]+" (sending)";
     document.getElementById("ac").textContent=a;
@@ -389,7 +394,7 @@ async function poll(){
     if(!loaded){
       on.value=s.on;off.value=s.off;automation.checked=s.automation;
       schedule.checked=s.schedule;start.value=s.start;end.value=s.end;
-      tgchats.value=s.tg_chats;tz.value=s.tz;loaded=true;
+      tgchats.value=s.tg_chats;tz.value=s.tz;loc.value=s.location;loaded=true;
     }
     const set=b=>b?"(set)":"(not set)";
     tgset.textContent=set(s.tg_token_set);apset.textContent=set(s.ap_pass_set);webset.textContent=set(s.web_pass_set);
@@ -423,21 +428,28 @@ String modeText(int minutes) {
   return "auto-on and auto-off";
 }
 
+const char* acLine(Ac s) {
+  return s == Ac::On ? "❄️ AC on" : s == Ac::Off ? "💤 AC off" : "❔ AC state unknown";
+}
+
+// Telegram status message. Network task only (it reads the weather).
 String statusText() {
   int minutes = localMinutes();
   uint32_t restS = restingSecondsLeft(millis());
-  String s = isnan(roomTemp) ? String("Temperature: no reading yet\n")
-                             : "Temperature: " + String(roomTemp, 1) + " °C, humidity " +
-                                   String(roomHumidity, 0) + "%\n";
-  s += String("AC: ") + name(confirmed);
-  if (wanted != confirmed) s += String(" → ") + name(wanted) + " (sending)";
-  s += "\nMode: " + modeText(minutes);
-  s += "\nOn at " + String(onAtC, 1) + " °C, off at " + String(offAtC, 1) + " °C";
-  s += "\nSchedule: " + (scheduleOn ? hhmm(startMin) + "–" + hhmm(endMin) : String("off"));
-  s += "\nTime: " + (minutes < 0 ? String("not synced") : hhmm(minutes));
-  if (restS) s += "\nCompressor rest: " + String(restS) + " s";
-  s += "\nLast change: " + lastChange;
-  s += "\nFirmware v" + ota::version();
+  String s = isnan(roomTemp) ? String("🏠 Room: no reading yet")
+                             : "🏠 Room " + String(roomTemp, 1) + " °C, " +
+                                   String(roomHumidity, 0) + "%";
+  String outside = weather::text();
+  if (outside.length()) s += "\n🌍 Outside: " + outside;
+  s += String("\n") + acLine(confirmed);
+  if (wanted != confirmed) s += String(" → sending ") + name(wanted);
+  s += "\n🤖 " + modeText(minutes);
+  s += "\n🎯 On at " + String(onAtC, 1) + " °C · off at " + String(offAtC, 1) + " °C";
+  s += "\n🌙 Schedule " + (scheduleOn ? hhmm(startMin) + "–" + hhmm(endMin) : String("off"));
+  s += "\n🕒 " + (minutes < 0 ? String("clock not synced") : hhmm(minutes));
+  if (restS) s += "\n⏳ Compressor rest " + String(restS) + " s";
+  s += "\n🔁 Last change: " + lastChange;
+  s += "\n📦 v" + ota::version();
   return s;
 }
 
@@ -476,14 +488,14 @@ void saveAutomation(bool enabled) {
 void announce(Ac s, const String& source) {
   int minutes = localMinutes();
   lastChange = String(name(s)) + (minutes < 0 ? "" : " at " + hhmm(minutes)) + ", " + source;
-  telegramNotify(String("AC turned ") + name(s) + " – " + source);
+  telegramNotify(String(s == Ac::On ? "❄️ AC on" : "💤 AC off") + " · " + source);
 }
 
 void startLearning() {
   learning = Ac::On;
   learnSince = millis();
   Serial.println("ir learn: waiting for ON, then OFF");
-  telegramNotify("Learning the remote: point it at the receiver and press ON.");
+  telegramNotify("📡 Learning the remote: point it at the receiver and press ON.");
 }
 
 // state: "on", "off" (manual for kManualMs) or "auto"; source says who asked.
@@ -549,6 +561,7 @@ void handleStatus() {
                 ",\"tg_chats\":\"" + telegramChats + "\"" +
                 ",\"ap_pass_set\":" + (setupApPassword.length() ? "true" : "false") +
                 ",\"web_pass_set\":" + (webPassword.length() ? "true" : "false") +
+                ",\"location\":\"" + weatherLocation + "\"" + weather::json() +
                 ",\"tz\":\"" + timeZone + "\"}";
   server.send(200, "application/json", json);
 }
@@ -650,16 +663,16 @@ String button(const String& text, const char* data) {
 // Inline keyboard under the status message; button labels show current values.
 String panelKeyboard() {
   String schedule = scheduleOn ? hhmm(startMin) + "-" + hhmm(endMin) : String("off");
-  return "[[" + button("Turn on", "on") + "," + button("Turn off", "off") + "," +
-         button("Auto", "auto") + "],[" +
-         button("On at " + String(onAtC - kButtonStepC, 1), "on-") + "," +
-         button("On at " + String(onAtC + kButtonStepC, 1), "on+") + "],[" +
-         button("Off at " + String(offAtC - kButtonStepC, 1), "off-") + "," +
-         button("Off at " + String(offAtC + kButtonStepC, 1), "off+") + "],[" +
-         button(String("Automation: ") + (automation ? "on" : "off"), "automation") + "," +
-         button("Schedule: " + schedule, "schedule") + "],[" +
-         button("Learn remote", "learn") + "," + button("Test ON", "test_on") + "," +
-         button("Test OFF", "test_off") + "],[" + button("Refresh", "refresh") + "]]";
+  return "[[" + button("❄️ On", "on") + "," + button("💤 Off", "off") + "," +
+         button("🤖 Auto", "auto") + "],[" +
+         button("🔽 On at " + String(onAtC - kButtonStepC, 1), "on-") + "," +
+         button("🔼 On at " + String(onAtC + kButtonStepC, 1), "on+") + "],[" +
+         button("🔽 Off at " + String(offAtC - kButtonStepC, 1), "off-") + "," +
+         button("🔼 Off at " + String(offAtC + kButtonStepC, 1), "off+") + "],[" +
+         button(String(automation ? "🟢" : "⚪️") + " Automation", "automation") + "," +
+         button("🌙 " + schedule, "schedule") + "],[" +
+         button("📡 Learn", "learn") + "," + button("🧪 Test ON", "test_on") + "," +
+         button("🧪 Test OFF", "test_off") + "],[" + button("🔄 Refresh", "refresh") + "]]";
 }
 
 // Handles a panel button; returns the short notice Telegram pops up.
@@ -745,7 +758,7 @@ void telegramPost(const String& text) { telegramSend(text, ""); }
 
 // A new release: one tap installs it.
 void telegramOfferUpdate(const String& text) {
-  telegramSend(text, "[[" + button("Install update", "update") + "]]");
+  telegramSend(text, "[[" + button("⬇️ Install update", "update") + "]]");
 }
 
 String telegramCommand(const String& cmd, const String& args, const String& who) {
@@ -815,15 +828,15 @@ void pollTelegram() {
   for (int i = 0; i < count; ++i) {
     const telegramMessage& msg = bot.messages[i];
     if (!telegramAllowed(msg.chat_id)) {
-      bot.sendMessage(msg.chat_id, "This chat can't control the AC. Chat id: " + msg.chat_id, "");
+      bot.sendMessage(msg.chat_id, "🔒 This chat can't control the AC. Chat id: " + msg.chat_id, "");
       continue;
     }
     if (msg.type == "callback_query" && msg.text == "update") {  // "Install update" under an announcement
       Serial.printf("telegram %s: button update\n", msg.chat_id.c_str());
-      bot.answerCallbackQuery(msg.query_id, "Installing...");
+      bot.answerCallbackQuery(msg.query_id, "⬇️ Installing...");
       deferredCommand = "/update";
       deferredChat = msg.chat_id;
-      bot.sendMessage(msg.chat_id, "Checking for updates...", "");
+      bot.sendMessage(msg.chat_id, "🔎 Checking for updates...", "");
       continue;
     }
     if (msg.type == "callback_query") {  // a panel button: update that message in place
@@ -853,7 +866,7 @@ void pollTelegram() {
     if (cmd == "/update" || cmd == "/rollback") {
       deferredCommand = cmd;
       deferredChat = msg.chat_id;
-      bot.sendMessage(msg.chat_id, cmd == "/update" ? "Checking for updates..." : "Rolling back...", "");
+      bot.sendMessage(msg.chat_id, cmd == "/update" ? "🔎 Checking for updates..." : "↩️ Rolling back...", "");
     } else if (cmd == "/status" || cmd == "/start") {
       String text, keyboard;
       {
@@ -921,6 +934,13 @@ void handleSetup() {
   String apPass = server.arg("ap_pass");
   String webPass = server.arg("web_pass");
   String tz = server.arg("tz");
+  String loc = server.arg("loc");
+  loc.replace(" ", "");
+  float lat, lon;
+  if (loc.length() && !weather::parseLocation(loc, lat, lon)) {
+    server.send(400, "text/plain", "Location: latitude,longitude in degrees, e.g. 51.5072,-0.1276");
+    return;
+  }
   token.trim();
   chats.replace(" ", "");
   tz.trim();
@@ -957,6 +977,9 @@ void handleSetup() {
     webPassword = webPass == "-" ? "" : webPass;
     prefs.putString("web_pass", webPassword);
   }
+  weatherLocation = loc;
+  prefs.putString("loc", weatherLocation);
+  weather::setLocation(weatherLocation);
   timeZone = tz;
   prefs.putString("tz", timeZone);
   setenv("TZ", timeZone.c_str(), 1);
@@ -994,7 +1017,7 @@ void serviceWifi() {
   }
   server.handleClient();
   if (!announcedOnline) {
-    telegramNotify("Online: http://" + WiFi.localIP().toString() + "/ (Wi-Fi " + WiFi.SSID() + ")");
+    telegramNotify("🟢 Online: http://" + WiFi.localIP().toString() + "/ · Wi-Fi " + WiFi.SSID());
     announcedOnline = true;
   }
   if (lastAnnounceAt == 0 || now - lastAnnounceAt >= kAnnounceMs) {
@@ -1024,6 +1047,8 @@ void setup() {
   setupApPassword = prefs.getString("ap_pass");
   telegramToken = prefs.getString("tg_token");
   telegramChats = prefs.getString("tg_chats");
+  weatherLocation = prefs.getString("loc");
+  weather::setLocation(weatherLocation);
   telegramClient.setCACert(TELEGRAM_CERTIFICATE_ROOT);
   bot.updateToken(telegramToken);
   configTzTime(timeZone.c_str(), "pool.ntp.org", "time.google.com");  // syncs once Wi-Fi is up
@@ -1068,6 +1093,7 @@ void networkTask(void*) {
     pollTelegram();
     flushOutbox();
     ota::loop(WiFi.status() == WL_CONNECTED, !telegramToken.length() || telegramReachable);
+    weather::loop(WiFi.status() == WL_CONNECTED && !ota::busy());
     delay(5);
   }
 }
