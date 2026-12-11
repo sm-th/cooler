@@ -275,6 +275,7 @@ void loop(bool wifiUp, bool telegramUp) {
       pendingVerify = false;
       prefs.remove("pending");
       hold("Updated to v" FW_VERSION ": self-test passed.");
+      checkedOnce = false;  // the boot-time check skipped announcing; check again now
     } else if (now >= kSelfTestMs) {
       String why = !wifiUp          ? "had no Wi-Fi"
                    : !serverReached ? "couldn't reach the update server"
