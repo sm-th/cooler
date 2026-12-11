@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 460" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="14">
+  <title>cooler wiring: ESP32 DevKit, DHT11, IR LED module, IR receiver module</title>
+  <style>
+    .box { fill: #f6f8fa; stroke: #57606a; stroke-width: 1.5; }
+    .title { font-weight: 600; fill: #24292f; }
+    .pin { fill: #24292f; }
+    .note { fill: #57606a; font-size: 12px; }
+    .w { fill: none; stroke-width: 3; stroke-linejoin: round; stroke-linecap: round; }
+    .v33 { stroke: #d1242f; } .gnd { stroke: #57606a; } .d4 { stroke: #0969da; }
+    .d18 { stroke: #bf8700; } .d19 { stroke: #1a7f37; }
+  </style>
+
+  <!-- ESP32 -->
+  <rect class="box" x="40" y="60" width="220" height="290" rx="8"/>
+  <text class="title" x="60" y="90">ESP32 DevKit</text>
+  <text class="note" x="60" y="110">30-pin, 3V3 side</text>
+  <g class="pin" text-anchor="end">
+    <text x="248" y="105">3V3</text>
+    <text x="248" y="155">GND</text>
+    <text x="248" y="205">D4 (GPIO4)</text>
+    <text x="248" y="255">D18 (GPIO18)</text>
+    <text x="248" y="305">D19 (GPIO19)</text>
+  </g>
+
+  <!-- DHT11 -->
+  <rect class="box" x="600" y="30" width="250" height="110" rx="8"/>
+  <text class="title" x="680" y="60">DHT11</text>
+  <text class="note" x="680" y="78">temperature, humidity</text>
+  <g class="pin"><text x="612" y="75">VCC</text><text x="612" y="100">GND</text><text x="612" y="125">DAT</text></g>
+
+  <!-- IR LED -->
+  <rect class="box" x="600" y="170" width="250" height="90" rx="8"/>
+  <text class="title" x="680" y="198">IR LED</text>
+  <text class="note" x="680" y="216">KY-005, middle pin unused</text>
+  <g class="pin"><text x="612" y="205">S</text><text x="612" y="230">−</text></g>
+
+  <!-- IR receiver -->
+  <rect class="box" x="600" y="285" width="250" height="110" rx="8"/>
+  <text class="title" x="680" y="313">IR receiver</text>
+  <text class="note" x="680" y="331">KY-022, only for learning</text>
+  <g class="pin"><text x="612" y="310">+</text><text x="612" y="335">−</text><text x="612" y="360">S</text></g>
+
+  <!-- wires: each signal has its own vertical channel -->
+  <path class="w v33" d="M260,100 H330 V70 H600 M330,100 V305 H600"/>
+  <path class="w gnd" d="M260,150 H360 V95 H600 M360,150 V225 H600 M360,225 V330 H600"/>
+  <path class="w d4" d="M260,200 H390 V120 H600"/>
+  <path class="w d18" d="M260,250 H420 V200 H600"/>
+  <path class="w d19" d="M260,300 H450 V355 H600"/>
+  <g fill="#24292f">
+    <circle cx="260" cy="100" r="4"/><circle cx="260" cy="150" r="4"/><circle cx="260" cy="200" r="4"/>
+    <circle cx="260" cy="250" r="4"/><circle cx="260" cy="300" r="4"/>
+    <circle cx="600" cy="70" r="4"/><circle cx="600" cy="95" r="4"/><circle cx="600" cy="120" r="4"/>
+    <circle cx="600" cy="200" r="4"/><circle cx="600" cy="225" r="4"/>
+    <circle cx="600" cy="305" r="4"/><circle cx="600" cy="330" r="4"/><circle cx="600" cy="355" r="4"/>
+  </g>
+
+  <!-- legend -->
+  <g transform="translate(40,420)" font-size="13" fill="#24292f">
+    <line class="w v33" x1="0" y1="-4" x2="28" y2="-4"/><text x="36" y="0">3.3 V</text>
+    <line class="w gnd" x1="110" y1="-4" x2="138" y2="-4"/><text x="146" y="0">ground</text>
+    <line class="w d4" x1="230" y1="-4" x2="258" y2="-4"/><text x="266" y="0">sensor data</text>
+    <line class="w d18" x1="380" y1="-4" x2="408" y2="-4"/><text x="416" y="0">IR out</text>
+    <line class="w d19" x1="490" y1="-4" x2="518" y2="-4"/><text x="526" y="0">IR in</text>
+  </g>
+</svg>
