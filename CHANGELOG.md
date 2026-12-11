@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.0](https://github.com/sm-th/cooler/compare/v0.1.2...v0.2.0) (2026-12-11)
+
+
+### Features
+
+* install an announced update with one tap in Telegram ([73b33ba](https://github.com/sm-th/cooler/commit/73b33ba068eed7a357130a94484e5a808d97271b))
+
+
+### Bug Fixes
+
+* announce a waiting update as soon as the self-test passes ([9ec2a60](https://github.com/sm-th/cooler/commit/9ec2a602dd242968982bf64c5258c45cd1b124db))
+* run networking in its own task so the thermostat never waits ([1fc4ff3](https://github.com/sm-th/cooler/commit/1fc4ff3bf7b1b99a1d39385dc09a7c6f4a1cac63))
+
 ## [0.1.2](https://github.com/sm-th/cooler/compare/v0.1.1...v0.1.2) (2026-12-11)
 
 
